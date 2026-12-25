@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.bluetooth.BluetoothAdapter
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
@@ -20,17 +21,25 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : Activity() {
     private lateinit var dashboard: DashboardView
     private lateinit var statusView: TextView
+    private lateinit var titleView: TextView
+    private lateinit var subtitleView: TextView
+    private val buttons = mutableListOf<Pair<Button, () -> String>>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // أول شاشة يجب أن تظهر فورًا مهما حدث: أي استثناء يعرض واجهة بديلة
-        // مرئية فيها سبب الخطأ بدل شاشة سوداء صامتة.
         try {
+            val prefs = getSharedPreferences("benprado", MODE_PRIVATE)
+            S.arabic = prefs.getBoolean("arabic", true)
+            TripRecorder.init(this)
             buildUi()
+            dashboard.mode = if (prefs.getBoolean("sport", false)) DriveMode.SPORT else DriveMode.NORMAL
         } catch (t: Throwable) {
             showFallback(t)
         }
@@ -39,10 +48,8 @@ class MainActivity : Activity() {
     private fun showFallback(t: Throwable) {
         runCatching {
             val tv = TextView(this).apply {
-                text = "بن برادو\n\nحدث خطأ عند بدء التطبيق:\n${t.javaClass.simpleName}: ${t.message}\n\nصوّر هذه الشاشة وأرسلها للمطوّر."
-                setTextColor(Color.WHITE)
-                textSize = 18f
-                gravity = Gravity.CENTER
+                text = "بن برادو / Ben Prado\n\n${t.javaClass.simpleName}: ${t.message}"
+                setTextColor(Color.WHITE); textSize = 18f; gravity = Gravity.CENTER
                 setPadding(dp(24), dp(24), dp(24), dp(24))
                 setBackgroundColor(0xFF072B52.toInt())
             }
@@ -52,79 +59,66 @@ class MainActivity : Activity() {
 
     private fun buildUi() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0xFF010711.toInt())
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
         }
-
-        // الترويسة
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(10), dp(16), dp(4))
         }
-        header.addView(TextView(this).apply {
-            text = "بن برادو  |  Prado 2006 GX ٤ سلندر خليجي"
-            setTextColor(Color.WHITE)
-            textSize = 19f
+        titleView = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 20f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        })
-        statusView = TextView(this).apply {
-            text = ObdHub.state.status
-            setTextColor(0xFF00D4FF.toInt())
-            textSize = 13f
         }
-        header.addView(statusView)
+        subtitleView = TextView(this).apply { setTextColor(0xFF93C5FD.toInt()); textSize = 12f }
+        statusView = TextView(this).apply { setTextColor(0xFF00D4FF.toInt()); textSize = 14f }
+        header.addView(titleView); header.addView(subtitleView); header.addView(statusView)
         root.addView(header)
 
         dashboard = DashboardView(this)
         root.addView(dashboard, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        // شريط الأزرار (قابل للتمرير أفقيًا — مناسب لشاشة السيارة)
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(8), dp(8), dp(8), dp(10))
             gravity = Gravity.CENTER
         }
-        bar.addView(actionButton("🔵 بلوتوث") { chooseBluetoothDevice() })
-        bar.addView(actionButton("📶 واي فاي") { connectWifiDialog() })
-        bar.addView(actionButton("▶ تجريبي") { ObdHub.startDemo() })
-        bar.addView(actionButton("🎛 الوضع") { chooseMode() })
-        bar.addView(actionButton("⚠ الأعطال") { showDtcs() })
-        bar.addView(actionButton("🧹 مسح الأعطال") { confirmClear() })
-        bar.addView(actionButton("⏹ قطع") { ObdHub.stop() })
+        fun addBtn(label: () -> String, onClick: () -> Unit) {
+            val b = actionButton(onClick)
+            buttons.add(b to label)
+            bar.addView(b)
+        }
+        addBtn({ "🔵 " + S.bluetooth }) { chooseBluetoothDevice() }
+        addBtn({ "📶 " + S.wifi }) { connectWifiDialog() }
+        addBtn({ "🎛 " + S.mode }) { chooseMode() }
+        addBtn({ "🧭 " + if (S.arabic) "الرحلات" else "Trips" }) { showTrips() }
+        addBtn({ "🤖 " + if (S.arabic) "حلّل بالذكاء الاصطناعي" else "AI analysis" }) { shareLatestTrip() }
+        addBtn({ "⚠ " + S.dtcs }) { showDtcs() }
+        addBtn({ "🧹 " + S.clearDtcs }) { confirmClear() }
+        addBtn({ "🚪 " + if (S.arabic) "الأبواب" else "Doors" }) { dashboard.doorsOpen = !dashboard.doorsOpen }
+        addBtn({ "⚠ " + if (S.arabic) "هزرد" else "Hazard" }) { dashboard.hazard = !dashboard.hazard }
+        addBtn({ "💡 " + if (S.arabic) "الأنوار" else "Lights" }) { dashboard.lights = !dashboard.lights }
+        addBtn({ "🌐 " + S.language }) { toggleLanguage(root) }
+        addBtn({ "⏹ " + S.disconnect }) { ObdHub.stop() }
         root.addView(HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             addView(bar)
         })
 
-        // المحتوى أولًا، ثم الأذونات بعد ظهور الشاشة (طلبها قبل setContentView
-        // كان يترك نافذة سوداء على بعض الأجهزة حتى يُحسم حوار الإذن).
         setContentView(root)
+        applyLanguage(root)
 
         ObdHub.listener = { s ->
             runOnUiThread {
                 runCatching {
                     dashboard.state = s
-                    statusView.text = s.status
-                    statusView.setTextColor(
-                        when {
-                            s.demo -> 0xFFFBBF24.toInt()
-                            s.connected -> 0xFF22C55E.toInt()
-                            else -> 0xFF00D4FF.toInt()
-                        }
-                    )
+                    statusView.text = S.statusText(s)
+                    statusView.setTextColor(if (s.connected) 0xFF22C55E.toInt() else 0xFF00D4FF.toInt())
                 }
             }
         }
-
-        root.post {
-            runCatching { requestNeededPermissions() }
-            // وضع تجريبي تلقائي عند الفتح: الشاشة حية فورًا للاستعراض،
-            // وأي اتصال بلوتوث/واي فاي يوقفه تلقائيًا.
-            runCatching { ObdHub.startDemo() }
-        }
+        root.post { runCatching { requestNeededPermissions() } }
     }
 
     override fun onDestroy() {
@@ -134,23 +128,34 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-    private fun actionButton(label: String, onClick: () -> Unit): Button =
-        Button(this).apply {
-            text = label
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            isAllCaps = false
-            background = GradientDrawable().apply {
-                cornerRadius = dp(12).toFloat()
-                setColor(0xFF0B2A4A.toInt())
-                setStroke(dp(1), 0xFF00D4FF.toInt())
-            }
-            val lp = LinearLayout.LayoutParams(-2, dp(52))
-            lp.marginEnd = dp(8)
-            layoutParams = lp
-            setPadding(dp(18), 0, dp(18), 0)
-            setOnClickListener { onClick() }
+    private fun actionButton(onClick: () -> Unit): Button = Button(this).apply {
+        setTextColor(Color.WHITE); textSize = 15f; isAllCaps = false
+        background = GradientDrawable().apply {
+            cornerRadius = dp(12).toFloat()
+            setColor(0xFF0B2A4A.toInt())
+            setStroke(dp(1), 0xFF00D4FF.toInt())
         }
+        val lp = LinearLayout.LayoutParams(-2, dp(54))
+        lp.marginEnd = dp(8)
+        layoutParams = lp
+        setPadding(dp(16), 0, dp(16), 0)
+        setOnClickListener { onClick() }
+    }
+
+    private fun applyLanguage(root: View) {
+        root.layoutDirection = if (S.arabic) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+        titleView.text = S.appTitle
+        subtitleView.text = S.subtitle + "  •  " + S.connectHint
+        statusView.text = S.statusText(ObdHub.state)
+        buttons.forEach { (b, label) -> b.text = label() }
+        dashboard.invalidate()
+    }
+
+    private fun toggleLanguage(root: View) {
+        S.arabic = !S.arabic
+        getSharedPreferences("benprado", MODE_PRIVATE).edit().putBoolean("arabic", S.arabic).apply()
+        applyLanguage(root)
+    }
 
     private fun requestNeededPermissions() {
         val perms = mutableListOf<String>()
@@ -168,15 +173,12 @@ class MainActivity : Activity() {
     private fun chooseBluetoothDevice() {
         requestNeededPermissions()
         val adapter = BluetoothAdapter.getDefaultAdapter()
-        if (adapter == null) { toast("هذا الجهاز لا يدعم البلوتوث"); return }
-        if (!adapter.isEnabled) { toast("شغّل البلوتوث أولًا من إعدادات الجهاز"); return }
+        if (adapter == null) { toast(S.noBt); return }
+        if (!adapter.isEnabled) { toast(S.btOff); return }
         val bonded = runCatching { adapter.bondedDevices?.toList() }.getOrNull().orEmpty()
         if (bonded.isEmpty()) {
-            AlertDialog.Builder(this)
-                .setTitle("لا توجد أجهزة مقترنة")
-                .setMessage("اقترن بقطعة ELM327 أولًا من إعدادات البلوتوث في الهاتف/الشاشة (غالبًا اسمها OBDII أو ELM327 وكلمة السر 1234 أو 0000)، ثم ارجع هنا.")
-                .setPositiveButton("فهمت", null)
-                .show()
+            AlertDialog.Builder(this).setTitle(S.noBondedTitle).setMessage(S.noBondedMsg)
+                .setPositiveButton(S.ok, null).show()
             return
         }
         val sorted = bonded.sortedByDescending {
@@ -184,75 +186,130 @@ class MainActivity : Activity() {
             n.contains("OBD") || n.contains("ELM") || n.contains("V-LINK") || n.contains("KONNWEI")
         }
         val names = sorted.map { "${ObdHub.safeName(it)}\n${it.address}" }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("اختر قطعة OBD (بلوتوث)")
+        AlertDialog.Builder(this).setTitle(S.chooseBt)
             .setItems(names) { _, which -> ObdHub.connectBluetooth(sorted[which]) }
-            .setNegativeButton("إلغاء", null)
-            .show()
+            .setNegativeButton(S.cancel, null).show()
     }
 
     private fun connectWifiDialog() {
         val input = EditText(this).apply {
-            setText("192.168.0.10:35000")
-            hint = "IP:Port"
-            setSingleLine(true)
+            setText("192.168.0.10:35000"); hint = "IP:Port"; setSingleLine(true)
         }
-        AlertDialog.Builder(this)
-            .setTitle("اتصال واي فاي ELM327")
-            .setMessage("اتصل أولًا بشبكة واي فاي القطعة (مثل WiFi_OBDII)، ثم اضغط اتصال. العنوان الافتراضي لأغلب القطع:")
-            .setView(input)
-            .setPositiveButton("اتصال") { _, _ ->
+        AlertDialog.Builder(this).setTitle(S.wifiTitle).setMessage(S.wifiMsg).setView(input)
+            .setPositiveButton(S.connect) { _, _ ->
                 val parts = input.text.toString().trim().split(":")
                 val host = parts.getOrNull(0)?.ifBlank { "192.168.0.10" } ?: "192.168.0.10"
                 val port = parts.getOrNull(1)?.toIntOrNull() ?: 35000
                 ObdHub.connectWifi(host, port)
             }
-            .setNegativeButton("إلغاء", null)
-            .show()
+            .setNegativeButton(S.cancel, null).show()
     }
 
     private fun chooseMode() {
-        val modes = DriveMode.values()
-        AlertDialog.Builder(this)
-            .setTitle("وضع العرض (السيارة ثابتة والخلفية تتغير)")
-            .setItems(modes.map { it.label }.toTypedArray()) { _, which ->
-                dashboard.mode = modes[which]
-            }
-            .show()
+        val labels = arrayOf(S.normalMode, S.sportMode)
+        AlertDialog.Builder(this).setTitle(S.chooseMode)
+            .setItems(labels) { _, which ->
+                dashboard.mode = if (which == 1) DriveMode.SPORT else DriveMode.NORMAL
+                getSharedPreferences("benprado", MODE_PRIVATE).edit()
+                    .putBoolean("sport", which == 1).apply()
+            }.show()
     }
+
+    // ---------- الرحلات والتحليل ----------
+
+    private fun tripSummaryLine(trip: Trip): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+        val dur = "${trip.durationSec / 3600}h ${(trip.durationSec % 3600) / 60}m"
+        return if (S.arabic)
+            "${fmt.format(Date(trip.startMs))} • $dur • ${"%.1f".format(trip.distanceKm)} كم • قصوى ${trip.maxSpeed} • تدوير ${trip.starts}"
+        else
+            "${fmt.format(Date(trip.startMs))} • $dur • ${"%.1f".format(trip.distanceKm)} km • max ${trip.maxSpeed} • starts ${trip.starts}"
+    }
+
+    private fun showTrips() {
+        val trips = TripRecorder.listTrips().toMutableList()
+        TripRecorder.current?.let { if (trips.none { t -> t.id == it.id }) trips.add(0, it) }
+        if (trips.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle(if (S.arabic) "سجل الرحلات" else "Trip log")
+                .setMessage(if (S.arabic)
+                    "لا رحلات مسجلة بعد. اتصل بالقطعة وسُق، وسيُسجَّل كل شيء تلقائيًا: منحنيات، مدة، مسافة، مرات تدوير، دعس بنزين."
+                else
+                    "No trips yet. Connect the adapter and drive — curves, duration, distance, starts and throttle are recorded automatically.")
+                .setPositiveButton(S.ok, null).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(if (S.arabic) "سجل الرحلات" else "Trip log")
+            .setItems(trips.map { tripSummaryLine(it) }.toTypedArray()) { _, which -> showTripDetail(trips[which]) }
+            .setNegativeButton(S.cancel, null).show()
+    }
+
+    private fun showTripDetail(trip: Trip) {
+        val ar = S.arabic
+        val msg = StringBuilder()
+        msg.appendLine(tripSummaryLine(trip))
+        msg.appendLine(if (ar) "سرعة متوسطة ${"%.0f".format(trip.avgSpeed)} كم/س • RPM أقصى ${trip.maxRpm} • حرارة قصوى ${trip.maxCoolant}°"
+            else "Avg speed ${"%.0f".format(trip.avgSpeed)} km/h • Max RPM ${trip.maxRpm} • Max coolant ${trip.maxCoolant}°C")
+        msg.appendLine(if (ar) "دعس قوي ${trip.heavyThrottleSec} ث • RPM عالٍ ${trip.highRpmSec} ث • عيّنات منحنى ${trip.samples.size}"
+            else "Heavy throttle ${trip.heavyThrottleSec}s • High RPM ${trip.highRpmSec}s • Curve samples ${trip.samples.size}")
+        msg.appendLine()
+        msg.appendLine(if (ar) "التحليل المحلي:" else "Local analysis:")
+        TripAnalysis.localFindings(trip).forEach { msg.appendLine("• $it") }
+        AlertDialog.Builder(this)
+            .setTitle(if (ar) "تفاصيل الرحلة" else "Trip details")
+            .setMessage(msg.toString())
+            .setPositiveButton(if (ar) "🤖 حلّل بالذكاء الاصطناعي (مشاركة)" else "🤖 AI analysis (share)") { _, _ -> shareTrip(trip) }
+            .setNegativeButton(S.cancel, null).show()
+    }
+
+    private fun shareLatestTrip() {
+        val trip = TripRecorder.current ?: TripRecorder.listTrips().firstOrNull()
+        if (trip == null) {
+            toast(if (S.arabic) "لا رحلة بعد — اتصل بالقطعة وسُق أولًا" else "No trip yet — connect and drive first")
+            return
+        }
+        shareTrip(trip)
+    }
+
+    private fun shareTrip(trip: Trip) {
+        val report = TripAnalysis.shareReport(trip)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, if (S.arabic) "تقرير رحلة بن برادو" else "Ben Prado trip report")
+            putExtra(Intent.EXTRA_TEXT, report)
+        }
+        startActivity(Intent.createChooser(intent,
+            if (S.arabic) "ابعت التقرير لـ Muse يحلله" else "Send the report to Muse for analysis"))
+    }
+
+    // ---------- الأعطال ----------
 
     private fun showDtcs() {
         ObdHub.refreshDtcs { dtcs ->
             runOnUiThread {
                 val msg = when {
-                    ObdHub.state.demo -> "أنت في الوضع التجريبي — لا توجد أعطال حقيقية."
-                    !ObdHub.state.connected -> "غير متصل بقطعة OBD بعد."
-                    dtcs.isEmpty() -> "لا توجد أكواد أعطال مخزنة ✓"
+                    !ObdHub.state.connected -> S.notConnectedMsg
+                    dtcs.isEmpty() -> S.noStoredCodes
                     else -> dtcs.joinToString("\n\n") { "$it — ${dtcDescription(it)}" }
                 }
-                AlertDialog.Builder(this)
-                    .setTitle("أكواد الأعطال DTC")
-                    .setMessage(msg)
-                    .setPositiveButton("تمام", null)
-                    .show()
+                AlertDialog.Builder(this).setTitle(S.dtcTitle).setMessage(msg)
+                    .setPositiveButton(S.ok, null).show()
             }
         }
     }
 
     private fun confirmClear() {
-        AlertDialog.Builder(this)
-            .setTitle("مسح أكواد الأعطال؟")
-            .setMessage("سيُرسل أمر Mode 04 لمسح الأكواد وإطفاء لمبة المكينة. المسح لا يصلح العطل نفسه، وقد تحتاج السيارة دورة قيادة لإعادة الفحص. متأكد؟")
-            .setPositiveButton("نعم، امسح") { _, _ ->
-                ObdHub.clearCodes { ok, msg ->
+        AlertDialog.Builder(this).setTitle(S.clearTitle).setMessage(S.clearMsg)
+            .setPositiveButton(S.clearYes) { _, _ ->
+                ObdHub.clearCodes { ok ->
                     runOnUiThread {
-                        toast(msg)
-                        if (ok) dashboard.state = ObdHub.state
+                        toast(if (ok) (if (S.arabic) "تم إرسال أمر المسح" else "Clear command sent")
+                              else S.notConnectedMsg)
                     }
                 }
             }
-            .setNegativeButton("إلغاء", null)
-            .show()
+            .setNegativeButton(S.cancel, null).show()
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
