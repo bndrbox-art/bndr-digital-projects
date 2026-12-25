@@ -152,7 +152,9 @@ object ObdHub {
             t.send("ATZ"); Thread.sleep(350)
             listOf("ATE0", "ATL0", "ATS0", "ATH0", "ATSP0").forEach { t.send(it); Thread.sleep(120) }
             publish(state.copy(statusCode = StatusCode.CONNECTED, detail = t.name, connected = true))
+            discoverSupported(t)
             var cycle = 0
+            var extraIdx = 0
             while (running && transport === t) {
                 val rpm = readPid(t, "010C") { b -> (b[0] * 256 + b[1]) / 4 } ?: state.rpm
                 val speed = readPid(t, "010D") { b -> b[0] } ?: state.speed
@@ -173,6 +175,18 @@ object ObdHub {
                 )
                 publish(next)
                 TripRecorder.onSample(next)
+                // قراءة إضافية دوّارة: 4 PIDs كل دورة من المدعوم فعليًا فقط
+                val sup = ExtraData.supported
+                val pool = ExtraPids.all.filter { sup == null || sup.contains(it.pidByte) }
+                if (pool.isNotEmpty()) {
+                    val vals = ExtraData.values.toMutableMap()
+                    repeat(4) {
+                        val def = pool[extraIdx % pool.size]; extraIdx++
+                        readPid(t, def.code) { b -> def.decode(b) }?.let { vals[def.code] = it }
+                    }
+                    ExtraData.values = vals
+                }
+                if (cycle % 40 == 20) runCatching { readToyotaAtf(t) }
                 cycle++
                 Thread.sleep(120)
             }
@@ -207,6 +221,62 @@ object ObdHub {
             val d = runCatching { readDtcs(t) }.getOrDefault(state.dtcs)
             publish(state.copy(dtcs = d, dtcChecked = true))
             onDone(d)
+        }
+    }
+
+    /** اكتشاف PIDs المدعومة فعليًا عبر 0100/0120/0140/0160. */
+    private fun discoverSupported(t: ElmTransport) {
+        val found = mutableSetOf<Int>()
+        var base = 0x00
+        while (base <= 0x60) {
+            val code = "01%02X".format(base)
+            val bytes = readPidRaw(t, code) ?: break
+            if (bytes.size < 4) break
+            for (i in 0 until 32) {
+                val byte = bytes[i / 8]
+                if (byte and (0x80 shr (i % 8)) != 0) found.add(base + i + 1)
+            }
+            if (base + 0x20 !in found) break
+            base += 0x20
+        }
+        ExtraData.supported = if (found.isEmpty()) null else found
+    }
+
+    private fun readPidRaw(t: ElmTransport, pid: String): List<Int>? {
+        val raw = runCatching { t.send(pid) }.getOrNull() ?: return null
+        if (raw.contains("NO DATA", true) || raw.contains("ERROR", true)) return null
+        val hex = raw.uppercase().replace(Regex("[^0-9A-F]"), "")
+        val marker = "41" + pid.removePrefix("01")
+        val idx = hex.indexOf(marker)
+        if (idx < 0) return null
+        return hex.substring(idx + marker.length).chunked(2)
+            .mapNotNull { if (it.length == 2) it.toIntOrNull(16) else null }
+    }
+
+    /**
+     * حرارة زيت الجير ATF — تجريبي غير مؤكد في برادو 2006.
+     * مصادر تويوتا/Torque تذكر Mode 21 PID D9 عبر هيدر 7E1 (وحدة الجير).
+     * إن لم ترد العربية ببيانات معقولة نعرض «غير مدعوم» ولا نخترع رقمًا.
+     */
+    private fun readToyotaAtf(t: ElmTransport) {
+        try {
+            t.send("ATSH7E1"); Thread.sleep(80)
+            val raw = t.send("21D9")
+            ExtraData.atfRaw = raw.replace(Regex("\\s+"), " ").take(80)
+            val hex = raw.uppercase().replace(Regex("[^0-9A-F]"), "")
+            val idx = hex.indexOf("61D9")
+            if (idx >= 0) {
+                val bytes = hex.substring(idx + 4).chunked(2)
+                    .mapNotNull { if (it.length == 2) it.toIntOrNull(16) else null }
+                // صيغة شائعة في مصادر تويوتا: أول بايت ناقص 40
+                val est = bytes.firstOrNull()?.minus(40)?.toDouble()
+                ExtraData.atfTempC = if (est != null && est in -20.0..160.0) est else null
+            } else {
+                ExtraData.atfTempC = null
+            }
+        } finally {
+            runCatching { t.send("ATSH7DF") }
+            Thread.sleep(60)
         }
     }
 

@@ -30,6 +30,7 @@ class MainActivity : Activity() {
     private lateinit var statusView: TextView
     private lateinit var titleView: TextView
     private lateinit var subtitleView: TextView
+    private lateinit var favoritesView: TextView
     private val buttons = mutableListOf<Pair<Button, () -> String>>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -73,7 +74,8 @@ class MainActivity : Activity() {
         }
         subtitleView = TextView(this).apply { setTextColor(0xFF93C5FD.toInt()); textSize = 12f }
         statusView = TextView(this).apply { setTextColor(0xFF00D4FF.toInt()); textSize = 14f }
-        header.addView(titleView); header.addView(subtitleView); header.addView(statusView)
+        favoritesView = TextView(this).apply { setTextColor(0xFFFACC15.toInt()); textSize = 14f }
+        header.addView(titleView); header.addView(subtitleView); header.addView(statusView); header.addView(favoritesView)
         root.addView(header)
 
         dashboard = DashboardView(this)
@@ -94,6 +96,7 @@ class MainActivity : Activity() {
         addBtn({ "🎛 " + S.mode }) { chooseMode() }
         addBtn({ "🧭 " + if (S.arabic) "الرحلات" else "Trips" }) { showTrips() }
         addBtn({ "🤖 " + if (S.arabic) "حلّل بالذكاء الاصطناعي" else "AI analysis" }) { shareLatestTrip() }
+        addBtn({ "📊 " + if (S.arabic) "كل البيانات" else "All data" }) { showAllData() }
         addBtn({ "⚠ " + S.dtcs }) { showDtcs() }
         addBtn({ "🧹 " + S.clearDtcs }) { confirmClear() }
         addBtn({ "🚪 " + if (S.arabic) "الأبواب" else "Doors" }) { dashboard.doorsOpen = !dashboard.doorsOpen }
@@ -115,6 +118,7 @@ class MainActivity : Activity() {
                     dashboard.state = s
                     statusView.text = S.statusText(s)
                     statusView.setTextColor(if (s.connected) 0xFF22C55E.toInt() else 0xFF00D4FF.toInt())
+                    updateFavorites()
                 }
             }
         }
@@ -281,6 +285,45 @@ class MainActivity : Activity() {
         }
         startActivity(Intent.createChooser(intent,
             if (S.arabic) "ابعت التقرير لـ Muse يحلله" else "Send the report to Muse for analysis"))
+    }
+
+    // ---------- كل البيانات والمفضلة ----------
+
+    private fun favoriteCodes(): MutableSet<String> =
+        getSharedPreferences("benprado", MODE_PRIVATE).getStringSet("favorites", emptySet())!!.toMutableSet()
+
+    private fun updateFavorites() {
+        val favs = favoriteCodes().mapNotNull { ExtraPids.byCode(it) }
+        favoritesView.text = if (favs.isEmpty()) "" else
+            "⭐ " + favs.joinToString("   •   ") { "${it.label}: ${ExtraData.displayValue(it)}" }
+    }
+
+    private fun showAllData() {
+        val ar = S.arabic
+        val favs = favoriteCodes()
+        val items = ExtraPids.all.map { def ->
+            val star = if (def.code in favs) "⭐ " else ""
+            "$star${def.label} (${def.code})\n${ExtraData.displayValue(def)}"
+        }.toMutableList()
+        val atf = ExtraData.atfTempC
+        items.add(
+            (if (ar) "حرارة زيت الجير ATF (تجريبي غير مؤكد) (21D9)\n" else "ATF temp (experimental, unconfirmed) (21D9)\n") +
+                if (atf != null) "%.0f °C".format(atf)
+                else if (ar) "غير مدعوم في عربيتك" else "Not supported on your car"
+        )
+        AlertDialog.Builder(this)
+            .setTitle(if (ar) "كل البيانات — اضغط لتثبيت/إلغاء المفضلة ⭐" else "All data — tap to pin/unpin favorite ⭐")
+            .setItems(items.toTypedArray()) { _, which ->
+                if (which < ExtraPids.all.size) {
+                    val code = ExtraPids.all[which].code
+                    val set = favoriteCodes()
+                    if (code in set) set.remove(code) else set.add(code)
+                    getSharedPreferences("benprado", MODE_PRIVATE).edit().putStringSet("favorites", set).apply()
+                    updateFavorites()
+                    showAllData()
+                }
+            }
+            .setNegativeButton(S.cancel, null).show()
     }
 
     // ---------- الأعطال ----------
