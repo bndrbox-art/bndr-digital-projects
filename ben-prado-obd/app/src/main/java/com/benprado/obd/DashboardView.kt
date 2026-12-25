@@ -112,24 +112,24 @@ class DashboardView(context: Context) : View(context) {
         }
         drawShowroom(c, w, h)
         if (w > h) {
-            val stageW = w * 0.48f
-            drawCarStage(c, 14f, 14f, stageW - 14f, h - 28f)
-            val rx = stageW + 10f; val rw = w - rx - 14f
+            val stageW = w * 0.50f
+            drawCarStage(c, 0f, 0f, stageW, h)
+            val rx = stageW + 6f; val rw = w - rx - 14f
             val gaugeH = h * 0.54f
             drawGauge(c, rx + rw * 0.25f, gaugeH / 2 + 10f, min(rw * 0.235f, gaugeH * 0.47f),
                 state.rpm / 6000f, "${state.rpm}", S.rpm, state.rpm > 4500)
             drawGauge(c, rx + rw * 0.75f, gaugeH / 2 + 10f, min(rw * 0.235f, gaugeH * 0.47f),
-                state.speed / 200f, "${state.speed}", "${S.speed} ${S.kmh}", state.speed > 140)
+                state.speed / 240f, "${state.speed}", "${S.speed} ${S.kmh}", state.speed > 140)
             drawTiles(c, rx, gaugeH + 18f, rw, h * 0.19f)
             drawGraph(c, rx, h * 0.79f, rw, h * 0.185f)
         } else {
             val stageH = h * 0.33f
-            drawCarStage(c, 14f, 14f, w - 28f, stageH)
+            drawCarStage(c, 0f, 0f, w, stageH)
             val gy = stageH + h * 0.165f
             drawGauge(c, w * 0.26f, gy, min(w * 0.225f, h * 0.145f),
                 state.rpm / 6000f, "${state.rpm}", S.rpm, state.rpm > 4500)
             drawGauge(c, w * 0.74f, gy, min(w * 0.225f, h * 0.145f),
-                state.speed / 200f, "${state.speed}", "${S.speed} ${S.kmh}", state.speed > 140)
+                state.speed / 240f, "${state.speed}", "${S.speed} ${S.kmh}", state.speed > 140)
             drawTiles(c, 14f, stageH + h * 0.325f, w - 28f, h * 0.165f)
             drawGraph(c, 14f, h * 0.845f, w - 28f, h * 0.13f)
         }
@@ -174,22 +174,16 @@ class DashboardView(context: Context) : View(context) {
     }
 
     private fun drawCarStage(c: Canvas, x: Float, y: Float, w: Float, h: Float) {
-        val rect = RectF(x, y, x + w, y + h)
-        stageRect = rect
-        glass(c, rect, 30f)
-        val floorY = y + h * 0.80f
-        c.save()
-        c.clipPath(Path().apply { addRoundRect(rect, 30f, 30f, Path.Direction.CW) })
-        // أرضية المعرض: تدرج داكن تحت خط الأفق فقط، بدون رسمة طريق
+        // بدون أي مستطيل أو إطار: السيارة على مشهد المعرض ملء المساحة
+        stageRect = RectF(x, y, x + w, y + h)
+        val floorY = y + h * 0.82f
+        // أرضية عاكسة هادئة تذوب في الخلفية، بلا حدود مرئية
         fill.shader = LinearGradient(0f, floorY, 0f, y + h,
-            intArrayOf(0x2EFFFFFF.toInt(), 0x05000000), null, Shader.TileMode.CLAMP)
+            intArrayOf(0x1FFFFFFF, 0x00000000), null, Shader.TileMode.CLAMP)
         c.drawRect(x, floorY, x + w, y + h, fill)
         fill.shader = null
-        stroke.color = 0x40FFFFFF; stroke.strokeWidth = 1f
-        c.drawLine(x + w * 0.06f, floorY, x + w * 0.94f, floorY, stroke)
         drawCar(c, x, y, w, h, floorY)
-        c.restore()
-        // اسم الوضع بهدوء أسفل المسرح
+        // اسم الوضع عائم بهدوء أسفل المشهد
         text.color = muted; text.textSize = min(26f, h * 0.045f)
         text.typeface = Typeface.DEFAULT
         c.drawText(if (mode == DriveMode.SPORT) S.sportMode else S.normalMode,
@@ -255,49 +249,82 @@ class DashboardView(context: Context) : View(context) {
         c.restore()
     }
 
-    /** عدّاد حديث: قوس متدرج متوهج، نقاط تدريج، رقم كبير نظيف. */
+    /** عدّاد أكشن سباق: أقواس مقسّمة حادة، إبرة مضيئة، منطقة حمراء، إحساس سرعة. */
     private fun drawGauge(c: Canvas, cx: Float, cy: Float, r: Float, fracRaw: Float,
                           value: String, label: String, alert: Boolean) {
         val frac = fracRaw.coerceIn(0f, 1f)
-        // قرص زجاجي
-        fill.color = 0x12FFFFFF
+        val sport = mode == DriveMode.SPORT
+        // قرص داكن حاد الحواف مع حلقة خارجية رفيعة
+        fill.shader = RadialGradient(cx, cy - r * 0.25f, r * 1.25f,
+            intArrayOf(0xFF1A212B.toInt(), 0xFF070A0F.toInt()), null, Shader.TileMode.CLAMP)
         c.drawCircle(cx, cy, r * 1.02f, fill)
-        stroke.color = 0x2EFFFFFF; stroke.strokeWidth = 1.2f
+        fill.shader = null
+        stroke.color = 0x40FFFFFF; stroke.strokeWidth = 1.4f
         c.drawCircle(cx, cy, r * 1.02f, stroke)
-        val arc = RectF(cx - r * 0.88f, cy - r * 0.88f, cx + r * 0.88f, cy + r * 0.88f)
-        // مسار خلفي رفيع
-        stroke.strokeWidth = r * 0.075f; stroke.strokeCap = Paint.Cap.ROUND
-        stroke.color = 0x26FFFFFF
-        c.drawArc(arc, 135f, 270f, false, stroke)
-        // قوس القيمة المتدرج المتوهج
-        if (frac > 0.003f) {
-            val cols = if (alert) intArrayOf(0xFFFF7A18.toInt(), 0xFFFF2D55.toInt())
-                       else intArrayOf(accentA(), accentB())
-            stroke.shader = SweepGradient(cx, cy, cols, floatArrayOf(0.35f, 0.95f))
-            stroke.setShadowLayer(r * 0.10f, 0f, 0f, cols[0])
-            c.drawArc(arc, 135f, 270f * frac, false, stroke)
-            stroke.clearShadowLayer(); stroke.shader = null
-            // نقطة مضيئة عند رأس القوس
-            val endAng = Math.toRadians((135f + 270f * frac).toDouble())
-            fill.color = cols[1]
-            fill.setShadowLayer(r * 0.12f, 0f, 0f, cols[1])
-            c.drawCircle(cx + (r * 0.88f * cos(endAng)).toFloat(),
-                cy + (r * 0.88f * sin(endAng)).toFloat(), r * 0.045f, fill)
-            fill.clearShadowLayer()
+        // شقوق أكشن مائلة أعلى القرص
+        stroke.strokeCap = Paint.Cap.BUTT
+        for (i in 0..2) {
+            stroke.color = if (sport) 0xFFFF5A1F.toInt() else accentA()
+            stroke.strokeWidth = r * 0.035f
+            val sx = cx - r * 0.34f + i * r * 0.30f
+            c.drawLine(sx, cy - r * 0.94f, sx + r * 0.16f, cy - r * 0.80f, stroke)
         }
-        // نقاط تدريج راقية
-        for (i in 0..20) {
-            val ang = Math.toRadians((135 + i * 13.5).toDouble())
-            val major = i % 5 == 0
-            fill.color = if (major) 0xB3FFFFFF.toInt() else 0x4DFFFFFF
-            c.drawCircle(cx + (r * 0.70f * cos(ang)).toFloat(),
-                cy + (r * 0.70f * sin(ang)).toFloat(), if (major) r * 0.016f else r * 0.010f, fill)
+        // أقواس مقسّمة (segments) حادة: 30 قطعة، المضاء منها حتى القيمة
+        val segs = 30
+        val arc = RectF(cx - r * 0.86f, cy - r * 0.86f, cx + r * 0.86f, cy + r * 0.86f)
+        val lit = (frac * segs).toInt()
+        for (i in 0 until segs) {
+            val t = i / (segs - 1f)
+            val start = 135f + t * 270f
+            val sweep = 270f / segs - 2.2f
+            stroke.strokeWidth = r * (0.10f + t * 0.05f)
+            stroke.strokeCap = Paint.Cap.BUTT
+            if (i < lit || (i == lit && frac > 0f)) {
+                // تدرج أكشن: سماوي/أخضر ثم أصفر ثم أحمر في المنطقة الخطرة
+                stroke.color = when {
+                    alert || t > 0.82f -> 0xFFFF2D2D.toInt()
+                    t > 0.62f -> 0xFFFFB300.toInt()
+                    sport -> if (t > 0.35f) 0xFFFF7A18.toInt() else 0xFFFFC400.toInt()
+                    t > 0.35f -> 0xFF00E5A0.toInt()
+                    else -> 0xFF00CFFF.toInt()
+                }
+                stroke.setShadowLayer(r * 0.07f, 0f, 0f, stroke.color)
+            } else {
+                stroke.color = if (t > 0.82f) 0x33FF2D2D else 0x1FFFFFFF
+                stroke.clearShadowLayer()
+            }
+            c.drawArc(arc, start, sweep, false, stroke)
         }
-        text.color = ivory; text.textSize = r * 0.46f
-        c.drawText(value, cx, cy + r * 0.16f, text)
-        text.color = muted; text.textSize = r * 0.155f
+        stroke.clearShadowLayer()
+        // تدريج رقمي حول القوس
+        text.color = 0xFF8B98A5.toInt(); text.textSize = r * 0.13f
+        text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        for (i in 0..6) {
+            val ang = Math.toRadians((135 + i * 45).toDouble())
+            val num = if (label.contains("km") || label.contains("السرعة")) "${i * 40}" else "${i}"
+            c.drawText(num, cx + (r * 0.66f * cos(ang)).toFloat(),
+                cy + (r * 0.66f * sin(ang)).toFloat() + r * 0.045f, text)
+        }
+        // إبرة مضيئة حادة من المركز لرأس القوس
+        val needleAng = Math.toRadians((135f + 270f * frac).toDouble())
+        val nx = cx + (r * 0.80f * cos(needleAng)).toFloat()
+        val ny = cy + (r * 0.80f * sin(needleAng)).toFloat()
+        val needleColor = if (alert) 0xFFFF2D2D.toInt() else if (sport) 0xFFFF7A18.toInt() else 0xFF00E5FF.toInt()
+        stroke.color = needleColor; stroke.strokeWidth = r * 0.035f
+        stroke.strokeCap = Paint.Cap.ROUND
+        stroke.setShadowLayer(r * 0.10f, 0f, 0f, needleColor)
+        c.drawLine(cx, cy, nx, ny, stroke)
+        stroke.clearShadowLayer()
+        fill.color = 0xFF11161D.toInt()
+        c.drawCircle(cx, cy, r * 0.085f, fill)
+        stroke.color = needleColor; stroke.strokeWidth = r * 0.025f
+        c.drawCircle(cx, cy, r * 0.085f, stroke)
+        // الرقم والعنوان تحت المركز، داخل القرص تمامًا
+        text.color = ivory; text.textSize = r * 0.36f
+        c.drawText(value, cx, cy + r * 0.50f, text)
+        text.color = muted; text.textSize = r * 0.145f
         text.typeface = Typeface.DEFAULT
-        c.drawText(label, cx, cy + r * 0.48f, text)
+        c.drawText(label, cx, cy + r * 0.72f, text)
         text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     }
 
@@ -317,18 +344,26 @@ class DashboardView(context: Context) : View(context) {
             val tx = x + (i % cols) * (tw + gap)
             val ty = y + (i / cols) * (th + gap)
             val rect = RectF(tx, ty, tx + tw, ty + th)
-            glass(c, rect, 20f)
+            glass(c, rect, 18f)
             if (alert) {
                 stroke.color = 0x99FF5A5A.toInt(); stroke.strokeWidth = 1.6f
-                c.drawRoundRect(rect, 20f, 20f, stroke)
+                c.drawRoundRect(rect, 18f, 18f, stroke)
             }
-            text.color = muted; text.textSize = min(23f, th * 0.25f)
+            val cxTile = tx + tw / 2f
+            // العنوان: يُصغَّر حتى يدخل عرض البلاطة، ومتمركز عموديًا بمقاييس الخط
             text.typeface = Typeface.DEFAULT
-            c.drawText(label, tx + tw / 2f, ty + th * 0.37f, text)
+            text.color = muted
+            text.textSize = min(24f, th * 0.27f)
+            while (text.measureText(label) > tw - 18f && text.textSize > 11f) text.textSize -= 1f
+            val lm = text.fontMetrics
+            c.drawText(label, cxTile, ty + th * 0.30f - (lm.ascent + lm.descent) / 2f, text)
+            // القيمة: داخل البلاطة حتمًا، متمركزة أفقيًا وعموديًا
             text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             text.color = if (alert) 0xFFFF8A8A.toInt() else ivory
-            text.textSize = min(40f, th * 0.44f)
-            c.drawText(value, tx + tw / 2f, ty + th * 0.84f, text)
+            text.textSize = min(42f, th * 0.46f)
+            while (text.measureText(value) > tw - 16f && text.textSize > 13f) text.textSize -= 1f
+            val vm = text.fontMetrics
+            c.drawText(value, cxTile, ty + th * 0.72f - (vm.ascent + vm.descent) / 2f, text)
         }
     }
 

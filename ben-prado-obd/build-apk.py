@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""بناء APK يدوي v3.0 مع دمج مكتبات AndroidX/Car App Library (Android Auto)
+"""بناء APK يدوي v4.0 مع دمج مكتبات AndroidX/Car App Library (Android Auto)
 بدون Gradle: تنزيل AAR/JAR مثبتة الإصدارات بـcurl من Google Maven/Maven Central،
 دمج الموارد والمانيفستات بـaapt2، توليد R للمكتبات، ترجمة Kotlin، d8، توقيع."""
 import os, re, shutil, subprocess, sys, zipfile
@@ -138,7 +138,7 @@ def main():
          "-A", os.path.join(ROOT, "app/src/main/assets"),
          "--java", gen_dir, "--no-static-lib-packages",
          "--min-sdk-version", "24", "--target-sdk-version", "34",
-         "--version-code", "4", "--version-name", "3.0"] + res_zips)
+         "--version-code", "5", "--version-name", "4.0"] + res_zips)
 
     # ---- توليد R للمكتبات من R.txt وربطها بمعرّفات التطبيق ----
     r_java = None
