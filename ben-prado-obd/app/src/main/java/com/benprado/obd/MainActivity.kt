@@ -52,7 +52,7 @@ class MainActivity : Activity() {
                 text = "بن برادو / Ben Prado\n\n${t.javaClass.simpleName}: ${t.message}"
                 setTextColor(Color.WHITE); textSize = 18f; gravity = Gravity.CENTER
                 setPadding(dp(24), dp(24), dp(24), dp(24))
-                setBackgroundColor(0xFF072B52.toInt())
+                setBackgroundColor(0xFF0A0D11.toInt())
             }
             setContentView(tv)
         }
@@ -62,7 +62,7 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0xFF010711.toInt())
+            setBackgroundColor(0xFF05070A.toInt())
         }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -72,9 +72,9 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE); textSize = 20f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
-        subtitleView = TextView(this).apply { setTextColor(0xFF93C5FD.toInt()); textSize = 12f }
-        statusView = TextView(this).apply { setTextColor(0xFF00D4FF.toInt()); textSize = 14f }
-        favoritesView = TextView(this).apply { setTextColor(0xFFFACC15.toInt()); textSize = 14f }
+        subtitleView = TextView(this).apply { setTextColor(0xFF9AA7B4.toInt()); textSize = 12f }
+        statusView = TextView(this).apply { setTextColor(0xFFD8B36A.toInt()); textSize = 14f }
+        favoritesView = TextView(this).apply { setTextColor(0xFFD8B36A.toInt()); textSize = 14f }
         header.addView(titleView); header.addView(subtitleView); header.addView(statusView); header.addView(favoritesView)
         root.addView(header)
 
@@ -100,8 +100,6 @@ class MainActivity : Activity() {
         addBtn({ "⚠ " + S.dtcs }) { showDtcs() }
         addBtn({ "🧹 " + S.clearDtcs }) { confirmClear() }
         addBtn({ "🚪 " + if (S.arabic) "الأبواب" else "Doors" }) { dashboard.doorsOpen = !dashboard.doorsOpen }
-        addBtn({ "⚠ " + if (S.arabic) "هزرد" else "Hazard" }) { dashboard.hazard = !dashboard.hazard }
-        addBtn({ "💡 " + if (S.arabic) "الأنوار" else "Lights" }) { dashboard.lights = !dashboard.lights }
         addBtn({ "🌐 " + S.language }) { toggleLanguage(root) }
         addBtn({ "⏹ " + S.disconnect }) { ObdHub.stop() }
         root.addView(HorizontalScrollView(this).apply {
@@ -117,7 +115,7 @@ class MainActivity : Activity() {
                 runCatching {
                     dashboard.state = s
                     statusView.text = S.statusText(s)
-                    statusView.setTextColor(if (s.connected) 0xFF22C55E.toInt() else 0xFF00D4FF.toInt())
+                    statusView.setTextColor(if (s.connected) 0xFF22C55E.toInt() else 0xFFD8B36A.toInt())
                     updateFavorites()
                 }
             }
@@ -135,9 +133,9 @@ class MainActivity : Activity() {
     private fun actionButton(onClick: () -> Unit): Button = Button(this).apply {
         setTextColor(Color.WHITE); textSize = 15f; isAllCaps = false
         background = GradientDrawable().apply {
-            cornerRadius = dp(12).toFloat()
-            setColor(0xFF0B2A4A.toInt())
-            setStroke(dp(1), 0xFF00D4FF.toInt())
+            cornerRadius = dp(26).toFloat()
+            setColor(0xFF141A21.toInt())
+            setStroke(dp(1), 0xFF33404E.toInt())
         }
         val lp = LinearLayout.LayoutParams(-2, dp(54))
         lp.marginEnd = dp(8)

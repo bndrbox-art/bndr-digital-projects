@@ -15,7 +15,7 @@ object S {
     val clearDtcs get() = t("مسح الأعطال", "Clear codes")
     val disconnect get() = t("قطع الاتصال", "Disconnect")
     val language get() = if (arabic) "English" else "العربية"
-    val normalMode get() = t("عادي — ظلط", "Normal — Asphalt")
+    val normalMode get() = t("عادي", "Normal")
     val sportMode get() = t("رياضي", "Sport")
     val chooseMode get() = t("وضع العرض", "Display mode")
     val rpm get() = "RPM"
