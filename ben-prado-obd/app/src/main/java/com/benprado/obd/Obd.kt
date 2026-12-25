@@ -105,7 +105,7 @@ object ObdHub {
                         dtcs = emptyList(), dtcChecked = true
                     )
                 )
-                Thread.sleep(220)
+                try { Thread.sleep(220) } catch (_: InterruptedException) { break }
             }
         }
     }

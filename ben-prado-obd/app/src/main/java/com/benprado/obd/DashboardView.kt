@@ -34,9 +34,38 @@ class DashboardView(context: Context) : View(context) {
 
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private var phase = 0f
+    private var drawFailed = false
+
+    init {
+        // رسم برمجي: بعض الشاشات الصينية والهواتف الضعيفة تعطي لوحة سوداء
+        // مع التسريع العتادي والتدرجات/المسارات المعقدة.
+        setLayerType(LAYER_TYPE_SOFTWARE, null)
+        // خلفية كحلية مرئية حتى لو فشل الرسم كليًا — لا سواد صامت.
+        setBackgroundColor(0xFF072B52.toInt())
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        try {
+            drawAll(canvas)
+        } catch (t: Throwable) {
+            // لا نعيد جدولة الرسم بعد فشل حتى لا ندخل حلقة أخطاء.
+            drawFailed = true
+            runCatching {
+                p.shader = null
+                p.style = Paint.Style.FILL
+                p.color = Color.WHITE
+                p.textAlign = Paint.Align.CENTER
+                p.typeface = Typeface.DEFAULT
+                p.textSize = 42f
+                canvas.drawText("بن برادو", width / 2f, height / 2f - 30f, p)
+                p.textSize = 26f
+                canvas.drawText("خطأ رسم: ${t.javaClass.simpleName}", width / 2f, height / 2f + 30f, p)
+            }
+        }
+    }
+
+    private fun drawAll(canvas: Canvas) {
         val w = width.toFloat(); val h = height.toFloat()
         if (w <= 0 || h <= 0) return
         phase += 0.016f
@@ -67,7 +96,9 @@ class DashboardView(context: Context) : View(context) {
         drawAnalysis(canvas, bar)
 
         if (state.connected && state.coolant >= 105) drawHeatWarning(canvas, w, h)
-        postInvalidateDelayed(50)
+        // 4 إطارات/ثانية تكفي للحركة ولا تخنق معالج الشاشات الضعيفة
+        // (كانت 20 إطارًا رسمًا كاملًا بالتدرجات).
+        if (!drawFailed) postInvalidateDelayed(250)
     }
 
     private data class Tile(val title: String, val value: String, val unit: String, val alert: Boolean = false)

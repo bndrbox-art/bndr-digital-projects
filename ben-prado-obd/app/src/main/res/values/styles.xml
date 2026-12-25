@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.BenPrado" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#010711</item>
-        <item name="android:statusBarColor">#010711</item>
-        <item name="android:navigationBarColor">#010711</item>
+        <!-- كحلي مرئي لا أسود: شاشة البدء نفسها دليل أن التطبيق فتح -->
+        <item name="android:windowBackground">#072B52</item>
+        <item name="android:statusBarColor">#072B52</item>
+        <item name="android:navigationBarColor">#072B52</item>
         <item name="android:fontFamily">sans</item>
     </style>
 </resources>

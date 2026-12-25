@@ -19,10 +19,10 @@ echo "== aapt2: الموارد والمانيفست =="
 "$BT/aapt2" compile --dir app/src/main/res -o "$OUT/res.zip"
 "$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$ANDROID_JAR" \
   --manifest app/src/main/AndroidManifest.xml --rename-manifest-package com.benprado.obd "$OUT/res.zip" \
-  --min-sdk-version 24 --target-sdk-version 34 --version-code 1 --version-name 1.0
+  --min-sdk-version 24 --target-sdk-version 34 --version-code 2 --version-name 1.1
 
 echo "== kotlinc: ترجمة Kotlin =="
-"$KOTLINC" -cp "$ANDROID_JAR" -jvm-target 17 -include-runtime \
+"$KOTLINC" -cp "$ANDROID_JAR" -jvm-target 1.8 -include-runtime \
   -d "$OUT/classes.jar" app/src/main/java/com/benprado/obd/*.kt
 
 echo "== d8: تحويل إلى dex =="

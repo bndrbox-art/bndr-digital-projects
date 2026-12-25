@@ -17,8 +17,10 @@
 
     <application
         android:label="بن برادو"
+        android:icon="@drawable/ic_launcher"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true"
+        android:hardwareAccelerated="false"
         android:theme="@style/Theme.BenPrado">
         <activity
             android:name=".MainActivity"

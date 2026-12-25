@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#072B52"
+        android:pathData="M0,0h108v108h-108z" />
+    <!-- جسم برادو أبيض مبسط -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M14,68 L16,50 Q17,44 24,43 L34,42 Q40,34 52,34 L66,34 Q74,35 79,43 L90,46 Q96,48 95,56 L94,68 L84,68 A9,9 0 1,0 66,68 L42,68 A9,9 0 1,0 24,68 Z" />
+    <path
+        android:fillColor="#10222E"
+        android:pathData="M36,42 L44,37 L54,37 L54,42 Z M58,37 L66,37 Q71,38 75,42 L58,42 Z" />
+    <path
+        android:fillColor="#14181C"
+        android:pathData="M33,68 m-7,0 a7,7 0 1,0 14,0 a7,7 0 1,0 -14,0 M75,68 m-7,0 a7,7 0 1,0 14,0 a7,7 0 1,0 -14,0" />
+    <path
+        android:fillColor="#00D4FF"
+        android:pathData="M14,78h80v4h-80z" />
+</vector>

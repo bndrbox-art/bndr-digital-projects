@@ -27,8 +27,31 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // أول شاشة يجب أن تظهر فورًا مهما حدث: أي استثناء يعرض واجهة بديلة
+        // مرئية فيها سبب الخطأ بدل شاشة سوداء صامتة.
+        try {
+            buildUi()
+        } catch (t: Throwable) {
+            showFallback(t)
+        }
+    }
+
+    private fun showFallback(t: Throwable) {
+        runCatching {
+            val tv = TextView(this).apply {
+                text = "بن برادو\n\nحدث خطأ عند بدء التطبيق:\n${t.javaClass.simpleName}: ${t.message}\n\nصوّر هذه الشاشة وأرسلها للمطوّر."
+                setTextColor(Color.WHITE)
+                textSize = 18f
+                gravity = Gravity.CENTER
+                setPadding(dp(24), dp(24), dp(24), dp(24))
+                setBackgroundColor(0xFF072B52.toInt())
+            }
+            setContentView(tv)
+        }
+    }
+
+    private fun buildUi() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        requestNeededPermissions()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -76,20 +99,31 @@ class MainActivity : Activity() {
             addView(bar)
         })
 
+        // المحتوى أولًا، ثم الأذونات بعد ظهور الشاشة (طلبها قبل setContentView
+        // كان يترك نافذة سوداء على بعض الأجهزة حتى يُحسم حوار الإذن).
         setContentView(root)
 
         ObdHub.listener = { s ->
             runOnUiThread {
-                dashboard.state = s
-                statusView.text = s.status
-                statusView.setTextColor(
-                    when {
-                        s.demo -> 0xFFFBBF24.toInt()
-                        s.connected -> 0xFF22C55E.toInt()
-                        else -> 0xFF00D4FF.toInt()
-                    }
-                )
+                runCatching {
+                    dashboard.state = s
+                    statusView.text = s.status
+                    statusView.setTextColor(
+                        when {
+                            s.demo -> 0xFFFBBF24.toInt()
+                            s.connected -> 0xFF22C55E.toInt()
+                            else -> 0xFF00D4FF.toInt()
+                        }
+                    )
+                }
             }
+        }
+
+        root.post {
+            runCatching { requestNeededPermissions() }
+            // وضع تجريبي تلقائي عند الفتح: الشاشة حية فورًا للاستعراض،
+            // وأي اتصال بلوتوث/واي فاي يوقفه تلقائيًا.
+            runCatching { ObdHub.startDemo() }
         }
     }
 
