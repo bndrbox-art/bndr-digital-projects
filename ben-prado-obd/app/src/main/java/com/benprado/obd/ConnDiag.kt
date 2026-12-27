@@ -43,6 +43,9 @@ object ConnDiag {
     @Volatile var negotiatedViaAtsp: String = ""
     @Volatile var savedProtocol: String = ""  // آخر ATSP نجح، محفوظ ويُستعمل أولًا
     @Volatile var sessionStartedMs: Long = 0
+    @Volatile var lastDisconnectStatus: Int = -1
+    @Volatile var lastDisconnectStage: String = ""
+    @Volatile var lastDisconnectReason: String = ""
 
     private val attempts = mutableListOf<JSONObject>()
     private val atLog = mutableListOf<JSONObject>()
@@ -146,6 +149,18 @@ object ConnDiag {
             while (attempts.size > 100) attempts.removeAt(0)
         }
         event("attempt_start", "#$attemptSeq $transport $detail")
+        save()
+    }
+
+    fun disconnect(status: Int, stage: String, reason: String) {
+        lastDisconnectStatus = status; lastDisconnectStage = stage; lastDisconnectReason = clean(reason)
+        synchronized(lock) {
+            currentAttempt?.put("disconnectStatus", status)
+                ?.put("disconnectStage", stage)
+                ?.put("disconnectReason", clean(reason))
+                ?.put("disconnectAt", fmt(System.currentTimeMillis()))
+        }
+        event("gatt_disconnected", "status=$status stage=$stage reason=$reason")
         save()
     }
 
@@ -288,6 +303,7 @@ object ConnDiag {
             .put("savedSuccessfulProtocol_ATSP", savedProtocol)
             .put("protocolAtDp_ATDP", protocolAtDp)
             .put("protocolAtDpn_ATDPN", protocolAtDpn)
+            .put("lastDisconnectStatus", lastDisconnectStatus).put("lastDisconnectStage", lastDisconnectStage).put("lastDisconnectReason", lastDisconnectReason)
             .put("attempts", att)
             .put("protocolTrials_ATSP_in_order", trials)
             .put("atLog", atl)
@@ -319,7 +335,7 @@ object ConnDiag {
         appendLine("--- محاولات الاتصال/Connection attempts (${att.size}) ---")
         if (att.isEmpty()) appendLine("لا محاولات مسجلة بعد/no attempts recorded yet")
         att.forEach { a ->
-            appendLine("  #${a.optInt("attempt")} ${a.optString("startedAt")} نقل/transport=${a.optString("transport")} نتيجة/result=${a.optString("result")} مرحلة/stage=${a.optString("lastStage")} مدة/durationMs=${a.optLong("durationMs")} سبب الانتهاء/endReason=${a.optString("endReason")} تراجع/backoffMs=${a.optLong("nextRetryBackoffMs")} تفصيل/detail=${a.optString("detail")}")
+            appendLine("  #${a.optInt("attempt")} ${a.optString("startedAt")} نقل/transport=${a.optString("transport")} نتيجة/result=${a.optString("result")} مرحلة/stage=${a.optString("lastStage")} مدة/durationMs=${a.optLong("durationMs")} سبب الانتهاء/endReason=${a.optString("endReason")} تراجع/backoffMs=${a.optLong("nextRetryBackoffMs")} تفصيل/detail=${a.optString("detail")} فصل/disconnectStatus=${a.optInt("disconnectStatus", -1)} disconnectStage=${a.optString("disconnectStage")} disconnectReason=${a.optString("disconnectReason")}")
         }
         appendLine("--- تجارب البروتوكول بالترتيب/Protocol trials ATSP in order (${trials.size}) ---")
         if (trials.isEmpty()) appendLine("لا تجارب مسجلة بعد/no trials recorded yet")

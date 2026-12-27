@@ -9,10 +9,10 @@ android {
 
     defaultConfig {
         applicationId 'com.benprado.obd'
-        minSdk 24
+        minSdk 21
         targetSdk 34
-        versionCode 27
-        versionName '26.0'
+        versionCode 29
+        versionName '28.0'
     }
 
     buildTypes {

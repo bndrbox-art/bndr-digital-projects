@@ -138,8 +138,8 @@ def main():
          "--manifest", merged_man, "--rename-manifest-package", "com.benprado.obd",
          "-A", os.path.join(ROOT, "app/src/main/assets"),
          "--java", gen_dir, "--no-static-lib-packages",
-         "--min-sdk-version", "24", "--target-sdk-version", "34",
-         "--version-code", "27", "--version-name", "26.0"] + res_zips)
+         "--min-sdk-version", "21", "--target-sdk-version", "34",
+         "--version-code", "29", "--version-name", "28.0"] + res_zips)
 
     # ---- توليد R للمكتبات من R.txt وربطها بمعرّفات التطبيق ----
     r_java = None
@@ -194,7 +194,7 @@ def main():
 
     # ---- d8 ----
     dex_dir = os.path.join(OUT, "dex"); shutil.rmtree(dex_dir, ignore_errors=True); os.makedirs(dex_dir)
-    run([os.path.join(BT, "d8"), "--lib", ANDROID_JAR, "--min-api", "24",
+    run([os.path.join(BT, "d8"), "--lib", ANDROID_JAR, "--min-api", "21",
          "--output", dex_dir, classes_jar] + jars)
 
     with_dex = os.path.join(OUT, "with-dex.apk")
@@ -212,7 +212,7 @@ def main():
              "-dname", "CN=Ben Prado Debug,O=BenPrado,C=QA"])
     apk = os.path.join(OUT, "ben-prado.apk")
     run([os.path.join(BT, "apksigner"), "sign", "--ks", ks, "--ks-pass", "pass:android",
-         "--key-pass", "pass:android", "--out", apk, aligned])
+         "--key-pass", "pass:android", "--v1-signing-enabled", "true", "--v2-signing-enabled", "true", "--v3-signing-enabled", "true", "--out", apk, aligned])
     run([os.path.join(BT, "apksigner"), "verify", apk])
     print("تم:", apk, os.path.getsize(apk), "bytes")
 

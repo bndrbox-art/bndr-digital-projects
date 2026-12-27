@@ -14,6 +14,8 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.UUID
@@ -38,7 +40,7 @@ data class PradoState(
 /** مراحل الاتصال اللحظية المعروضة في النافذة المنبثقة (مثل Car Scanner). */
 enum class ConnPhase {
     IDLE, SCANNING, FOUND, CONNECTING_ADAPTER, ADAPTER_CONNECTED,
-    CONNECTING_ECU, ECU_CONNECTED, FAILED, DISCONNECTED, RECONNECTING
+    CONNECTING_ECU, ECU_CONNECTED, WAITING_IGNITION, FAILED, DISCONNECTED, RECONNECTING
 }
 data class ConnEvent(val phase: ConnPhase, val detail: String, val atMs: Long = System.currentTimeMillis())
 
@@ -114,6 +116,8 @@ class BleElmTransport(
     @Volatile private var mtu = 23
     @Volatile private var discoverStarted = false
     @Volatile private var needsDrain = false
+    @Volatile private var gattStage = "CONNECTING_GATT"
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val notifyQueue = java.util.ArrayDeque<BluetoothGattCharacteristic>()
     @Volatile private var descriptorToken = 0
     override val dead: Boolean get() = failed != null
@@ -121,12 +125,12 @@ class BleElmTransport(
     private var notifyChar: BluetoothGattCharacteristic? = null
 
     private fun fail(msg: String) { synchronized(lock) { if (failed == null) failed = msg; lock.notifyAll() } }
-    private fun markReady() { synchronized(lock) { ready = true; lock.notifyAll() } }
+    private fun markReady() { gattStage = "BLE_READY"; synchronized(lock) { ready = true; lock.notifyAll() } }
 
     private val callback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             when {
-                newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS -> {
+                newState == BluetoothProfile.STATE_CONNECTED -> { // زي الفحص الناجح حرفيًا: أي CONNECTED يكمل مهما كان status
                     ConnDiag.attemptStage("GATT_CONNECTED", "status=$status")
                     ConnDiag.event("gatt_connected", "status=$status newState=$newState")
                     onPhase(if (S.arabic) "وصلنا للقطعة — جاري تجهيز الاتصال…" else "Adapter reached — preparing connection…")
@@ -134,20 +138,20 @@ class BleElmTransport(
                     // MTU 512، بدون requestConnectionPriority (الأولوية العالية
                     // مع MTU في v23/v24 مشتبه فيها مع الشاشة الصينية/الكلون)،
                     // اكتشاف بعد رد MTU أو بعد 1.5 ثانية.
+                    gattStage = "CONNECTED_MTU"
                     val asked = runCatching { gatt.requestMtu(512) }.getOrDefault(false)
                     ConnDiag.setMtu(512, mtu); ConnDiag.event("mtu_request", "requestMtu(512) accepted=$asked")
-                    thread(name = "ble-mtu-wait") {
-                        Thread.sleep(if (asked) 1500 else 300); startDiscover(gatt)
-                    }
+                    // زي الفحص: Handler الرئيسي، اكتشاف بعد 1.5ث لو ما جاء رد MTU
+                    mainHandler.postDelayed({ startDiscover(gatt) }, if (asked) 1500L else 300L)
                 }
                 newState == BluetoothProfile.STATE_DISCONNECTED -> {
-                    ConnDiag.event("gatt_disconnected", "status=$status newState=$newState")
-                    fail("BLE disconnected (GATT status $status" +
+                    ConnDiag.disconnect(status, gattStage, "STATE_DISCONNECTED before/at stage $gattStage")
+                    fail("BLE disconnected (GATT status $status stage=$gattStage" +
                         if (status == 133) " — خطأ 133 الشائع، إعادة محاولة" else ")")
                 }
                 status != BluetoothGatt.GATT_SUCCESS -> {
-                    ConnDiag.event("gatt_error", "status=$status newState=$newState")
-                    fail("BLE connection error (GATT status $status)")
+                    ConnDiag.disconnect(status, gattStage, "GATT error newState=$newState stage=$gattStage")
+                    fail("BLE connection error (GATT status $status stage=$gattStage)")
                 }
             }
         }
@@ -158,6 +162,7 @@ class BleElmTransport(
             startDiscover(gatt)
         }
         private fun startDiscover(gatt: BluetoothGatt) {
+            gattStage = "DISCOVERING_SERVICES"
             synchronized(lock) { if (discoverStarted) return; discoverStarted = true }
             if (!runCatching { gatt.discoverServices() }.getOrDefault(false)) {
                 synchronized(lock) { discoverStarted = false }
@@ -170,12 +175,14 @@ class BleElmTransport(
             }
         }
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            gattStage = "SERVICES_DISCOVERED"
             ConnDiag.event("services_discovered", "status=$status count=${gatt.services.size}")
             if (status != BluetoothGatt.GATT_SUCCESS) { fail("BLE services failed (status $status)"); return }
             // أزواج ELM327 BLE المعروفة أولًا (كتابة/إشعار من نفس الخدمة)
+            // نفس أزواج برنامج الفحص الناجح حرفيًا وبنفس الترتيب
             val knownPairs = listOf(
                 "fff2" to "fff1", "ffe1" to "ffe1", "2af1" to "2af0",
-                "6e400002" to "6e400003", "ae01" to "ae02", "fff1" to "fff1"
+                "6e400002" to "6e400003", "ae01" to "ae02", "ae02" to "ae01", "fff1" to "fff1"
             )
             val all = gatt.services.flatMap { it.characteristics }
             fun find(short: String) = all.firstOrNull { it.uuid.toString().lowercase().contains(short) }
@@ -232,6 +239,7 @@ class BleElmTransport(
                     (ch.properties and (BluetoothGattCharacteristic.PROPERTY_NOTIFY or
                         BluetoothGattCharacteristic.PROPERTY_INDICATE)) != 0
             }.forEach { toEnable.add(it) }
+            gattStage = "ENABLING_CCCD"
             synchronized(lock) { notifyQueue.clear(); notifyQueue.addAll(toEnable) }
             enableNextNotify(gatt)
         }
@@ -288,10 +296,12 @@ class BleElmTransport(
     }
 
     // TRANSPORT_LE صريح: بدونها قد يحاول أندرويد GATT فوق الكلاسيك فيفشل/يعلّق
+    // زي الفحص الناجح حرفيًا: connectGatt(this=النشاط نفسه, false, callback, TRANSPORT_LE)
+    // لا applicationContext — بعض شاشات MTK تتصرف مختلف مع سياق التطبيق.
     private val gatt: BluetoothGatt =
         if (Build.VERSION.SDK_INT >= 23)
-            device.connectGatt(context.applicationContext, false, callback, BluetoothDevice.TRANSPORT_LE)
-        else device.connectGatt(context.applicationContext, false, callback)
+            device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        else device.connectGatt(context, false, callback)
 
     fun awaitReady(timeoutMs: Long) {
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -363,10 +373,9 @@ class BleElmTransport(
     }
 
     override fun close() {
-        runCatching { // مسح كاش GATT القديم — علاج معروف لخطأ 133 المتكرر
-            gatt.javaClass.getMethod("refresh").invoke(gatt)
-        }
+        // نفس ترتيب الفحص الناجح حرفيًا: disconnect ثم refresh ثم close
         runCatching { gatt.disconnect() }
+        runCatching { gatt.javaClass.getMethod("refresh").invoke(gatt) }
         runCatching { gatt.close() }
     }
 }
@@ -471,7 +480,7 @@ object ObdHub {
             detail = "BLE ${safeName(device)}"))
         publishConn(ConnPhase.CONNECTING_ADAPTER,
             if (S.arabic) "جاري الاتصال بالقطعة…" else "Connecting to adapter…")
-        val appCtx = context.applicationContext
+        val appCtx = context // النشاط نفسه زي الفحص الناجح، لا applicationContext
         val address = device.address
         worker = thread(name = "benprado-ble") {
             var failures = 0
@@ -485,6 +494,9 @@ object ObdHub {
                     if (failures > 0) {
                         val scanned = scanForAdapter(address, 4000)
                         ConnDiag.event("ble_scan_assist", "found=${scanned != null} (scan never blocks direct connect)")
+                        // تهدئة زي الفحص: وقف المسح/الاكتشاف ثم 800ms قبل GATT
+                        runCatching { BluetoothAdapter.getDefaultAdapter()?.cancelDiscovery() }
+                        Thread.sleep(800)
                     }
                     if (!running || gen != generation) break
                     val fresh = runCatching {
@@ -495,7 +507,7 @@ object ObdHub {
                     val t = BleElmTransport(appCtx, fresh) { detail ->
                         if (gen == generation) publishConn(ConnPhase.CONNECTING_ADAPTER, detail)
                     }
-                    t.awaitReady(15000)
+                    t.awaitReady(22000) // مهلة الفحص الناجح للمحاولة الواحدة
                     startPolling(t, gen)
                     ConnDiag.attemptEnd(true, "polling ended cleanly")
                 } catch (e: Exception) {
@@ -586,8 +598,18 @@ object ObdHub {
                 elmReply = runCatching { diagSend(t, "ATZ", 2500) }.getOrDefault("")
                 if (elmReply.contains("ELM", true) || elmReply.isNotBlank()) break
             }
-            if (elmReply.isBlank())
-                throw java.io.IOException("متصل بالقطعة لكنها لم ترد على ATZ — أطفئ/شغّل السويتش وأعد تركيب القطعة")
+            // معلومة بندر الحاسمة: بالسويتش بس بدون تدوير القطعة/الكمبيوتر
+            // ساكتين، وبعد التدوير بيصل عادي. سكوت ECU ما سبب فصل BLE:
+            // نبقى منتظرين بهدوء ونفحص ATZ كل 3 ثوانٍ لحدي ما يدور.
+            while (elmReply.isBlank()) {
+                if (!running || gen != generation) throw java.io.IOException("stopped")
+                if (t.dead) throw java.io.IOException("BLE disconnected while waiting ignition")
+                publishConn(ConnPhase.WAITING_IGNITION,
+                    if (S.arabic) "منتظر تدوير المحرك…" else "Waiting for engine start…")
+                ConnDiag.attemptStage("WAITING_IGNITION", "adapter silent (switch only?), BLE kept open")
+                Thread.sleep(3000)
+                elmReply = runCatching { diagSend(t, "ATZ", 2500) }.getOrDefault("")
+            }
             publishConn(ConnPhase.ADAPTER_CONNECTED,
                 "${t.name}: " + elmReply.replace(Regex("\\s+"), " ").take(40))
             // إعدادات آمنة مجربة (v22/الفحص): ATH1 رؤوس شغالة، ATAT1 توقيت
@@ -600,9 +622,20 @@ object ObdHub {
             }
             ConnDiag.attemptStage("ELM_INITIALIZED", elmReply.replace(Regex("\\s+"), " ").take(80))
             publishConn(ConnPhase.CONNECTING_ECU, "جاري الاتصال بكمبيوتر السيارة ECU…")
-            val ecuOk = negotiateProtocol(t)
-            if (!ecuOk) throw java.io.IOException(
-                "متصل بالقطعة، لكن كمبيوتر السيارة لم يرد — تأكد السويتش شغال (ON)")
+            var ecuOk = negotiateProtocol(t)
+            while (!ecuOk) {
+                if (!running || gen != generation) throw java.io.IOException("stopped")
+                if (t.dead) throw java.io.IOException("BLE disconnected while waiting ignition")
+                publishConn(ConnPhase.WAITING_IGNITION,
+                    if (S.arabic) "منتظر تدوير المحرك…" else "Waiting for engine start…")
+                ConnDiag.attemptStage("WAITING_IGNITION", "ECU silent (switch only?), BLE kept open, re-probing")
+                Thread.sleep(4000)
+                // فحص خفيف بالمحفوظ/6 أولًا؛ لو رد، التفاوض الكامل ينجح طوالي
+                val probeProto = ConnDiag.savedProtocol.ifBlank { "6" }
+                runCatching { diagSend(t, "ATSP$probeProto", 1200) }
+                val probe = runCatching { diagSend(t, "0100", 3500) }.getOrDefault("")
+                if (parsePidLines(probe, "0100").isNotEmpty()) ecuOk = negotiateProtocol(t)
+            }
             publish(state.copy(statusCode = StatusCode.CONNECTED, detail = t.name, connected = true))
             ConnDiag.attemptEcuConnected(ExtraData.protocol)
             publishConn(ConnPhase.ECU_CONNECTED, "متصل بكمبيوتر السيارة — ${ExtraData.protocol}")
@@ -655,8 +688,19 @@ object ObdHub {
                     altSpeed = !altSpeed
                 }
                 if (rpmRaw == null && speedRaw == null) {
-                    if (++deadCycles >= 25) throw java.io.IOException("القطعة توقفت عن الرد — إعادة اتصال")
-                } else deadCycles = 0
+                    // محرك طفي/سويتش بس: ECU ساكت ما يعني فصل BLE.
+                    // ننتظر بهدوء ونكمل أول ما يرد، بدون حلقة فصل/إعادة ربط.
+                    if (++deadCycles >= 25) {
+                        publishConn(ConnPhase.WAITING_IGNITION,
+                            if (S.arabic) "منتظر تدوير المحرك…" else "Waiting for engine start…")
+                        ConnDiag.attemptStage("WAITING_IGNITION", "readings silent, BLE kept open")
+                        Thread.sleep(1000)
+                    }
+                } else {
+                    if (deadCycles >= 25) publishConn(ConnPhase.ECU_CONNECTED,
+                        if (S.arabic) "متصل بكمبيوتر السيارة" else "ECU connected")
+                    deadCycles = 0
+                }
                 var next = state.copy(
                     statusCode = StatusCode.CONNECTED, detail = t.name, connected = true,
                     rpm = rpmRaw ?: state.rpm, speed = speedRaw ?: state.speed
@@ -664,8 +708,8 @@ object ObdHub {
                 publish(next)                 // رسم فوري بأحدث قيمة، بدون تكديس
                 TripRecorder.onSample(next)
 
-                // --- قيمة ثانوية واحدة كل 3 ثوانٍ فقط، وبينها دورات سرعة كثيرة ---
-                if (System.currentTimeMillis() - lastSecondaryAt >= 3000) {
+                // --- قيمة ثانوية واحدة كل ثانية فقط، وبينها دورات سرعة كثيرة ---
+                if (System.currentTimeMillis() - lastSecondaryAt >= 1000) {
                     lastSecondaryAt = System.currentTimeMillis()
                     when (val code = secondary[secondaryIdx++ % secondary.size]) {
                     "0105" -> readPid(t, code, 200) { b -> b[0] - 40 }?.let { next = next.copy(coolant = it) }
@@ -680,8 +724,8 @@ object ObdHub {
                     if (next != state) publish(next)
                 }
 
-                // --- حساس إضافي واحد كل 8 ثوانٍ (لا يحجب العدادات) ---
-                if (pool.isNotEmpty() && System.currentTimeMillis() - lastExtraAt >= 8000) {
+                // --- حساس إضافي واحد كل 3 ثوانٍ (لا يحجب العدادات) ---
+                if (pool.isNotEmpty() && System.currentTimeMillis() - lastExtraAt >= 3000) {
                     lastExtraAt = System.currentTimeMillis()
                     val def = pool[extraIdx % pool.size]; extraIdx++
                     val v = readPid(t, def.code, 250) { b -> def.decode(b) }
@@ -694,7 +738,7 @@ object ObdHub {
                 // 01A6 عداد قياسي (أحدث)، 0131 من مسح الأعطال، 0121 لمبة شغالة.
                 // ما في PID تويوتا معروف موثوق لعداد/Trip A/B في برادو 2006،
                 // فما نخترع DID؛ دول + العداد الداخلي وكشف الفجوة البديل.
-                if (System.currentTimeMillis() - lastOdoAt >= 20000) {
+                if (System.currentTimeMillis() - lastOdoAt >= 10000) {
                     lastOdoAt = System.currentTimeMillis()
                     val code = odoCodes[odoIdx++ % odoCodes.size]
                     ExtraData.odoProbed = true
@@ -721,10 +765,10 @@ object ObdHub {
                 // (refreshDtcs) — ما في أي فحص دوري/تلقائي في الخلفية.
                 // لا فحص ATF دوري أثناء المشي (كان يحجب ثواني بتغيير الهيدر)
                 cycle++
-                // v24: إيقاع معتدل مستهدف ~150ms للدورة الأساسية، أخف على
-                // الشاشة والقطعة من مطاردة 90ms، والتنعيم في الواجهة يملأ
-                // ما بين القرايات. لو الطلب نفسه أخد أطول، ما في نوم إضافي.
-                val remainMs = 150L - (System.currentTimeMillis() - cycleStartAt)
+                // بندر: رجّع السرعات القديمة السمحه ~90ms للسرعة والدورات،
+                // طالما الاتصال ثابت وانتظار السويتش ما بيتكسر. لو الطلب
+                // نفسه أخد أطول، ما في نوم إضافي فوقه.
+                val remainMs = 90L - (System.currentTimeMillis() - cycleStartAt)
                 if (remainMs > 0) Thread.sleep(remainMs)
             }
         } catch (e: Exception) {

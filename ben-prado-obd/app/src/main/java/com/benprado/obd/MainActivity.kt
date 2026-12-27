@@ -409,6 +409,7 @@ class MainActivity : Activity() {
         if (autoBtStarted && (ObdHub.connPhase == ConnPhase.SCANNING ||
             ObdHub.connPhase == ConnPhase.CONNECTING_ADAPTER ||
             ObdHub.connPhase == ConnPhase.CONNECTING_ECU ||
+            ObdHub.connPhase == ConnPhase.WAITING_IGNITION ||
             ObdHub.connPhase == ConnPhase.RECONNECTING)) return
         autoBtStarted = true
         chooseBluetoothDevice()
@@ -1103,7 +1104,8 @@ gravity = Gravity.CENTER
             ConnPhase.CONNECTING_ADAPTER to (if (ar) "جاري الاتصال بالقطعة" else "Connecting to adapter"),
             ConnPhase.ADAPTER_CONNECTED to (if (ar) "متصل بالقطعة (ELM327 يرد)" else "Connected to adapter (ELM327 replies)"),
             ConnPhase.CONNECTING_ECU to (if (ar) "جاري الاتصال بكمبيوتر السيارة ECU" else "Connecting to car ECU"),
-            ConnPhase.ECU_CONNECTED to (if (ar) "متصل بكمبيوتر السيارة ✓" else "Connected to car ECU ✓")
+            ConnPhase.ECU_CONNECTED to (if (ar) "متصل بكمبيوتر السيارة ✓" else "Connected to car ECU ✓"),
+            ConnPhase.WAITING_IGNITION to (if (ar) "منتظر تدوير المحرك…" else "Waiting for engine start…")
         )
         val curIdx = order.indexOfFirst { it.first == phase }
         val sb = StringBuilder()
@@ -1238,9 +1240,12 @@ gravity = Gravity.CENTER
                         android.os.Handler(mainLooper).postDelayed({
                             if (ObdHub.connPhase == ConnPhase.SCANNING ||
                                 ObdHub.connPhase == ConnPhase.FOUND) {
-                                stopBleScan(); connectDevice(d)
+                                // زي الفحص الناجح: وقف المسح والاكتشاف الكلاسيك، و800ms تهدئة
+                                stopBleScan()
+                                runCatching { BluetoothAdapter.getDefaultAdapter()?.cancelDiscovery() }
+                                android.os.Handler(mainLooper).postDelayed({ connectDevice(d) }, 800)
                             }
-                        }, 200)
+                        }, 0)
                     }
                 }
             }
@@ -1255,7 +1260,6 @@ gravity = Gravity.CENTER
         bleScanCb = cb
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
-            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
             .build()
         val started = runCatching { scanner.startScan(null, settings, cb) }.isSuccess
         if (!started) {
