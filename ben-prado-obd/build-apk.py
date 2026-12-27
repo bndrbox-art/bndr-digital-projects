@@ -46,6 +46,7 @@ LIBRARIES = [
     ("androidx.viewpager", "viewpager", "1.0.0", "aar"),
     ("com.google.guava", "guava", "31.1-android", "jar"),
     ("com.google.guava", "failureaccess", "1.0.1", "jar"),
+    ("com.google.zxing", "core", "3.5.3", "jar"),
 ]
 REPOS = ["https://dl.google.com/dl/android/maven2", "https://repo.maven.apache.org/maven2"]
 NS = "http://schemas.android.com/apk/res/android"
@@ -138,7 +139,7 @@ def main():
          "-A", os.path.join(ROOT, "app/src/main/assets"),
          "--java", gen_dir, "--no-static-lib-packages",
          "--min-sdk-version", "24", "--target-sdk-version", "34",
-         "--version-code", "5", "--version-name", "4.0"] + res_zips)
+         "--version-code", "27", "--version-name", "26.0"] + res_zips)
 
     # ---- توليد R للمكتبات من R.txt وربطها بمعرّفات التطبيق ----
     r_java = None

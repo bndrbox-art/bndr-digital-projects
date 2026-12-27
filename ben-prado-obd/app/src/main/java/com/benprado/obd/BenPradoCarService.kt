@@ -47,11 +47,11 @@ class BenPradoCarScreen(carContext: androidx.car.app.CarContext) : Screen(carCon
             .addItem(Row.Builder().setTitle(S.statusText(s)).build())
             .addItem(Row.Builder().setTitle("RPM: ${s.rpm}   |   ${S.speed}: ${s.speed} ${S.kmh}").build())
             .addItem(Row.Builder().setTitle(
-                "${S.coolant}: ${s.coolant}°C   |   MAF: ${"%.1f".format(s.maf)} g/s   |   ${S.battery}: ${s.voltage}"
+                "${S.coolant}: ${s.coolant}°C   |   ${S.maf}: ${"%.1f".format(s.maf)}   |   ${S.battery}: ${s.voltage}"
             ).build())
             .addItem(Row.Builder().setTitle(
-                "STFT: ${"%.1f".format(s.stft)}%   |   LTFT: ${"%.1f".format(s.ltft)}%" +
-                    if (s.throttle >= 0) "   |   ${if (ar) "الدعس" else "Throttle"}: ${"%.0f".format(s.throttle)}%" else ""
+                "${S.stft}: ${"%.1f".format(s.stft)}   |   ${S.ltft}: ${"%.1f".format(s.ltft)}" +
+                    if (s.throttle >= 0) "   |   ${S.throttle}: ${"%.0f".format(s.throttle)}%" else ""
             ).build())
         if (trip != null) {
             list.addItem(Row.Builder().setTitle(
@@ -66,7 +66,7 @@ class BenPradoCarScreen(carContext: androidx.car.app.CarContext) : Screen(carCon
 
         return ListTemplate.Builder()
             .setSingleList(list.build())
-            .setTitle("بن برادو — Prado 2006 GX")
+            .setTitle("برادو بن")
             .setHeaderAction(Action.APP_ICON)
             .build()
     }

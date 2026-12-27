@@ -7,12 +7,31 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import kotlin.math.abs
+import kotlin.math.*
 
 /** عيّنة واحدة في منحنيات الرحلة. */
 data class Sample(
     val tSec: Long, val rpm: Int, val speed: Int, val coolant: Int,
     val maf: Double, val stft: Double, val ltft: Double, val throttle: Double, val volt: Double
+)
+
+data class GpsPoint(val ts: Long, val lat: Double, val lon: Double,
+                    val alt: Double, val speedKmh: Double, val accuracy: Double)
+
+/** جزء مسافة بمصدر واحد: ECU والبلوتوث متصل، أو GPS والبلوتوث فاصل. بدون ازدواج. */
+data class DistanceSegment(
+    val source: String,                // "ECU" أو "GPS"
+    val startMs: Long,
+    var endMs: Long = 0,
+    var km: Double = 0.0
+)
+
+/** فترة فصل بلوتوث داخل الرحلة: زمنها ومسافة GPS المقطوعة خلالها. */
+data class DisconnectPeriod(
+    val startMs: Long,
+    var endMs: Long = 0,               // 0 = لسه فاصل وقت كتابة التقرير
+    val gpsKmAtStart: Double = 0.0,
+    var gpsKmDuring: Double = 0.0
 )
 
 data class Trip(
@@ -24,10 +43,20 @@ data class Trip(
     var maxSpeed: Int = 0,
     var maxRpm: Int = 0,
     var maxCoolant: Int = 0,
+    var fuelLiters: Double = 0.0,      // وقود مستهلك تقديري من MAF
     var heavyThrottleSec: Long = 0,    // ثواني دعس فوق 70%
     var highRpmSec: Long = 0,          // ثواني RPM فوق 3500
     val samples: MutableList<Sample> = mutableListOf(),
-    val dtcs: MutableSet<String> = mutableSetOf()
+    val dtcs: MutableSet<String> = mutableSetOf(),
+    val gpsPoints: MutableList<GpsPoint> = mutableListOf(),
+    var gpsDistanceKm: Double = 0.0,
+    var gpsMaxSpeed: Double = 0.0,
+    val disconnects: MutableList<DisconnectPeriod> = mutableListOf(),
+    // مسافة مدمجة بدون ازدواج: ECU والبلوتوث متصل + GPS بس وقت الفصل
+    var mergedDistanceKm: Double = 0.0,
+    var ecuSegmentKm: Double = 0.0,
+    var gpsSegmentKm: Double = 0.0,
+    val distanceSegments: MutableList<DistanceSegment> = mutableListOf()
 ) {
     val durationSec: Long get() = ((if (endMs > 0) endMs else System.currentTimeMillis()) - startMs) / 1000
     val avgSpeed: Double get() = if (durationSec > 0) distanceKm / (durationSec / 3600.0) else 0.0
@@ -44,6 +73,18 @@ object TripRecorder {
     private var lastSpeed = 0
     private var engineWasOn = false
     private var lastSaveMs = 0L
+    @Volatile var ecuConnected = false; private set
+
+    /** إضافة جزء مسافة لمصدره ودمجه بدون ازدواج، مع تجميع الأجزاء المتتالية. */
+    private fun addSegmentKm(trip: Trip, source: String, km: Double, nowMs: Long) {
+        if (!km.isFinite() || km <= 0) return
+        trip.mergedDistanceKm += km
+        if (source == "ECU") trip.ecuSegmentKm += km else trip.gpsSegmentKm += km
+        val last = trip.distanceSegments.lastOrNull()
+        if (last != null && last.source == source && nowMs - last.endMs < 120_000) {
+            last.endMs = nowMs; last.km += km
+        } else trip.distanceSegments.add(DistanceSegment(source, nowMs, nowMs, km))
+    }
 
     fun init(ctx: Context) { appContext = ctx.applicationContext }
 
@@ -55,7 +96,15 @@ object TripRecorder {
     @Synchronized
     fun onSample(st: PradoState) {
         val now = System.currentTimeMillis()
+        ecuConnected = true
+        // رجع البلوتوث: اقفل فترة الفصل المفتوحة وسجّل مسافة GPS خلالها
+        current?.disconnects?.lastOrNull()?.takeIf { it.endMs == 0L }?.let { p ->
+            p.endMs = now
+            p.gpsKmDuring = (current!!.gpsDistanceKm - p.gpsKmAtStart).coerceAtLeast(0.0)
+        }
         val engineOn = st.rpm > 400
+        // فجوة طويلة بعد فصل = رحلة جديدة، والقديمة محفوظة كاملة
+        current?.let { if (lastSampleMs > 0 && now - lastSampleMs > 30 * 60_000L) finalizeCurrent() }
         if (current == null) {
             current = Trip(id = now, startMs = now)
             engineWasOn = false
@@ -67,8 +116,11 @@ object TripRecorder {
 
         val dtSec = if (lastSampleMs > 0) (now - lastSampleMs) / 1000.0 else 0.0
         if (dtSec in 0.0..10.0) {
-            // مسافة بتكامل السرعة (متوسط السرعتين)
-            trip.distanceKm += (st.speed + lastSpeed) / 2.0 * dtSec / 3600.0
+            // مسافة بتكامل السرعة (متوسط السرعتين) — مصدر ECU والبلوتوث متصل
+            val dKm = (st.speed + lastSpeed) / 2.0 * dtSec / 3600.0
+            trip.distanceKm += dKm
+            addSegmentKm(trip, "ECU", dKm, now)
+            trip.fuelLiters += FuelCalc.litersPerHour(st.maf) * dtSec / 3600.0
             if (st.throttle >= 70.0) trip.heavyThrottleSec += dtSec.toLong().coerceAtLeast(0)
             if (st.rpm >= 3500) trip.highRpmSec += dtSec.toLong().coerceAtLeast(0)
         }
@@ -90,17 +142,76 @@ object TripRecorder {
             )
         }
         // حفظ دوري كل 30 ثانية حتى لا تضيع الرحلة لو أُغلق التطبيق
-        if (now - lastSaveMs > 30_000) { lastSaveMs = now; save(trip) }
+        if (now - lastSaveMs > 10_000) { lastSaveMs = now; save(trip) }
+    }
+
+    /** فصل مؤقت: الرحلة تبقى مفتوحة ومحفوظة، وتكمل عند إعادة الربط.
+     *  GPS يستمر مستقلًا أثناء الفصل؛ مسافة ECU تتوقف لحدي ما يرجع البلوتوث. */
+    @Synchronized
+    fun onDisconnected() {
+        ecuConnected = false
+        current?.let { trip ->
+            if (trip.disconnects.lastOrNull()?.endMs != 0L)
+                trip.disconnects.add(DisconnectPeriod(System.currentTimeMillis(),
+                    gpsKmAtStart = trip.gpsDistanceKm))
+            save(trip)
+        }
+        lastSampleMs = 0
+        engineWasOn = false
     }
 
     @Synchronized
-    fun onDisconnected() {
+    fun finalizeCurrent() {
         val trip = current ?: return
         trip.endMs = System.currentTimeMillis()
-        if (trip.durationSec >= 20) save(trip) else deleteFile(trip)
+        trip.disconnects.lastOrNull()?.takeIf { it.endMs == 0L }?.let { p ->
+            p.endMs = trip.endMs
+            p.gpsKmDuring = (trip.gpsDistanceKm - p.gpsKmAtStart).coerceAtLeast(0.0)
+        }
+        if (trip.samples.size >= 3 || trip.gpsPoints.size >= 3) save(trip) else deleteFile(trip)
         current = null
         lastSampleMs = 0
         engineWasOn = false
+    }
+
+    fun haversineKm(a: GpsPoint, b: GpsPoint): Double {
+        val r = 6371.0
+        val dLat = Math.toRadians(b.lat - a.lat)
+        val dLon = Math.toRadians(b.lon - a.lon)
+        val h = sin(dLat / 2).pow(2) +
+            cos(Math.toRadians(a.lat)) * cos(Math.toRadians(b.lat)) * sin(dLon / 2).pow(2)
+        return 2 * r * asin(sqrt(h))
+    }
+
+    /** نقطة GPS: تُسجَّل في الرحلة الحالية، أو تبدأ رحلة لو العربية ماشة. */
+    @Synchronized
+    fun onGps(pt: GpsPoint) {
+        if (pt.accuracy > 60.0) return
+        if (current == null) {
+            if (pt.speedKmh < 5.0) return
+            current = Trip(id = pt.ts, startMs = pt.ts)
+        }
+        val trip = current!!
+        val last = trip.gpsPoints.lastOrNull()
+        if (last != null) {
+            if (pt.ts - last.ts < 900) return
+            val d = haversineKm(last, pt)
+            val dtH = (pt.ts - last.ts) / 3_600_000.0
+            // تجاهل قفزات GPS الوهمية
+            if (dtH > 0 && d / dtH < 220.0 && d > 0.002) {
+                trip.gpsDistanceKm += d
+                // الدمج بدون ازدواج: GPS يكمل المسافة بس والبلوتوث فاصل؛
+                // والبلوتوث متصل المصدر هو كمبيوتر العربية وGPS للمقارنة فقط.
+                if (!ecuConnected) addSegmentKm(trip, "GPS", d, pt.ts)
+            }
+        }
+        trip.gpsPoints.add(pt)
+        trip.gpsMaxSpeed = maxOf(trip.gpsMaxSpeed, pt.speedKmh)
+        // GPS شغال والبلوتوث فاصل: حدّث مسافة فترة الفصل المفتوحة أول بأول
+        trip.disconnects.lastOrNull()?.takeIf { it.endMs == 0L }?.let { p ->
+            p.gpsKmDuring = (trip.gpsDistanceKm - p.gpsKmAtStart).coerceAtLeast(0.0)
+        }
+        if (pt.ts - lastSaveMs > 10_000) { lastSaveMs = pt.ts; save(trip) }
     }
 
     private fun fileFor(trip: Trip): File? = tripsDir()?.let { File(it, "trip-${trip.id}.json") }
@@ -123,7 +234,7 @@ object TripRecorder {
     fun toJson(trip: Trip): JSONObject {
         val o = JSONObject()
         o.put("id", trip.id); o.put("startMs", trip.startMs); o.put("endMs", trip.endMs)
-        o.put("starts", trip.starts); o.put("distanceKm", trip.distanceKm)
+        o.put("starts", trip.starts); o.put("distanceKm", trip.distanceKm).put("fuelLiters", trip.fuelLiters)
         o.put("maxSpeed", trip.maxSpeed); o.put("maxRpm", trip.maxRpm); o.put("maxCoolant", trip.maxCoolant)
         o.put("heavyThrottleSec", trip.heavyThrottleSec); o.put("highRpmSec", trip.highRpmSec)
         o.put("dtcs", JSONArray(trip.dtcs.toList()))
@@ -133,13 +244,38 @@ object TripRecorder {
                 .put(s.maf).put(s.stft).put(s.ltft).put(s.throttle).put(s.volt))
         }
         o.put("samples", arr)
+        o.put("gpsDistanceKm", trip.gpsDistanceKm); o.put("gpsMaxSpeed", trip.gpsMaxSpeed)
+        val disc = JSONArray()
+        for (p in trip.disconnects) disc.put(JSONObject()
+            .put("startMs", p.startMs).put("endMs", p.endMs)
+            .put("durationSec", if (p.endMs > 0) (p.endMs - p.startMs) / 1000 else 0)
+            .put("gpsKmDuringDisconnect", p.gpsKmDuring)
+            .put("note", "Bluetooth disconnected: ECU distance stopped, GPS distance kept counting independently. This does NOT mean the car speedometer/odometer is faulty."))
+        o.put("bluetoothDisconnects", disc)
+        o.put("mergedDistanceKm", trip.mergedDistanceKm)
+        o.put("ecuSegmentKm", trip.ecuSegmentKm).put("gpsSegmentKm", trip.gpsSegmentKm)
+        val segs = JSONArray()
+        for (s in trip.distanceSegments) segs.put(JSONObject()
+            .put("source", s.source).put("startMs", s.startMs).put("endMs", s.endMs)
+            .put("km", s.km))
+        o.put("distanceSegments", segs)
+        o.put("howToReadDistances", JSONObject()
+            .put("ecuDistanceKm", "Integrated from ECU speed ONLY while Bluetooth was connected. It stops during disconnects.")
+            .put("gpsDistanceKm", "Independent GPS (phone/head unit). It keeps counting while Bluetooth is disconnected, as long as the app and GPS run.")
+            .put("mergedDistanceKm", "No double counting: ECU speed while Bluetooth connected + GPS only while Bluetooth disconnected. Source of each part is in distanceSegments. Fuel range and Trip A decrease by this merged distance.")
+            .put("gpsCaveat", "GPS is practically reliable outdoors, but can weaken or drop in tunnels, basements/underground parking, and dense covered areas; GPS km during such places may undercount.")
+            .put("warning", "ECU km lower than GPS km after a Bluetooth disconnect is EXPECTED and is NOT evidence of a faulty car speedometer or odometer. Only compare ECU vs GPS over periods with no disconnect."))
+        val g = JSONArray()
+        for (pt in trip.gpsPoints) g.put(JSONArray().put(pt.ts).put(pt.lat).put(pt.lon)
+            .put(pt.alt).put(pt.speedKmh).put(pt.accuracy))
+        o.put("gps", g)
         return o
     }
 
     private fun fromJson(o: JSONObject): Trip {
         val trip = Trip(
             id = o.optLong("id"), startMs = o.optLong("startMs"), endMs = o.optLong("endMs"),
-            starts = o.optInt("starts"), distanceKm = o.optDouble("distanceKm"),
+            starts = o.optInt("starts"), distanceKm = o.optDouble("distanceKm"), fuelLiters = o.optDouble("fuelLiters"),
             maxSpeed = o.optInt("maxSpeed"), maxRpm = o.optInt("maxRpm"), maxCoolant = o.optInt("maxCoolant"),
             heavyThrottleSec = o.optLong("heavyThrottleSec"), highRpmSec = o.optLong("highRpmSec")
         )
@@ -153,7 +289,46 @@ object TripRecorder {
                     a.optDouble(4), a.optDouble(5), a.optDouble(6), a.optDouble(7), a.optDouble(8))
             )
         }
+        trip.gpsDistanceKm = o.optDouble("gpsDistanceKm"); trip.gpsMaxSpeed = o.optDouble("gpsMaxSpeed")
+        val disc = o.optJSONArray("bluetoothDisconnects")
+        if (disc != null) for (i in 0 until disc.length()) {
+            val p = disc.optJSONObject(i) ?: continue
+            trip.disconnects.add(DisconnectPeriod(p.optLong("startMs"), p.optLong("endMs"),
+                gpsKmDuring = p.optDouble("gpsKmDuringDisconnect")))
+        }
+        val g = o.optJSONArray("gps")
+        if (g != null) for (i in 0 until g.length()) {
+            val a = g.optJSONArray(i) ?: continue
+            trip.gpsPoints.add(GpsPoint(a.optLong(0), a.optDouble(1), a.optDouble(2),
+                a.optDouble(3), a.optDouble(4), a.optDouble(5)))
+        }
+        val segs = o.optJSONArray("distanceSegments")
+        if (segs != null) for (i in 0 until segs.length()) {
+            val s = segs.optJSONObject(i) ?: continue
+            trip.distanceSegments.add(DistanceSegment(s.optString("source"),
+                s.optLong("startMs"), s.optLong("endMs"), s.optDouble("km")))
+        }
+        trip.ecuSegmentKm = o.optDouble("ecuSegmentKm", trip.distanceKm)
+        trip.gpsSegmentKm = o.optDouble("gpsSegmentKm",
+            trip.disconnects.sumOf { it.gpsKmDuring })
+        trip.mergedDistanceKm = o.optDouble("mergedDistanceKm",
+            trip.ecuSegmentKm + trip.gpsSegmentKm)
         return trip
+    }
+
+    /** مسار GPX يفتحه أي تطبيق خرائط. */
+    fun toGpx(trip: Trip): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+        fmt.timeZone = java.util.TimeZone.getTimeZone("UTC")
+        val sb = StringBuilder()
+        sb.appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
+        sb.appendLine("""<gpx version="1.1" creator="Ben Prado" xmlns="http://www.topografix.com/GPX/1/1">""")
+        sb.appendLine("<trk><name>Ben Prado ${fmt.format(Date(trip.startMs))}</name><trkseg>")
+        for (pt in trip.gpsPoints) {
+            sb.appendLine("""<trkpt lat="${pt.lat}" lon="${pt.lon}"><ele>${"%.1f".format(pt.alt)}</ele><time>${fmt.format(Date(pt.ts))}</time><speed>${"%.2f".format(pt.speedKmh / 3.6)}</speed></trkpt>""")
+        }
+        sb.appendLine("</trkseg></trk></gpx>")
+        return sb.toString()
     }
 }
 
@@ -241,11 +416,69 @@ object TripAnalysis {
     fun shareReport(trip: Trip): String {
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
         val sb = StringBuilder()
-        sb.appendLine("تقرير رحلة — بن برادو (Toyota Prado 2006 GX, 4-cylinder Gulf)")
+        sb.appendLine("تقرير رحلة — برادو بن (Toyota Prado)")
         sb.appendLine("Trip report — Ben Prado OBD")
         sb.appendLine("البداية/Start: ${fmt.format(Date(trip.startMs))}")
         sb.appendLine("المدة/Duration: ${trip.durationSec / 3600}h ${(trip.durationSec % 3600) / 60}m ${trip.durationSec % 60}s")
-        sb.appendLine("المسافة/Distance: ${"%.1f".format(trip.distanceKm)} km")
+        // ===== كيف تقرأ المسافات — مهم لأي محلل (إنسان أو ذكاء اصطناعي) =====
+        sb.appendLine("⚠ كيف تقرأ المسافات / HOW TO READ THE DISTANCES:")
+        sb.appendLine("- مسافة الكمبيوتر ECU km: محسوبة من سرعة كمبيوتر العربية، وتتوقف تمامًا لما البلوتوث يفصل، وترجع تكمل لما يربط.")
+        sb.appendLine("  ECU km is integrated from ECU speed ONLY while Bluetooth is connected; it stops during disconnects.")
+        sb.appendLine("- مسافة GPS km: مستقلة تمامًا من GPS التلفون/الشاشة، وتستمر تعدّ حتى والبلوتوث فاصل، طول ما التطبيق والGPS شغالين.")
+        sb.appendLine("  GPS km is independent and keeps counting while Bluetooth is disconnected (app + GPS running).")
+        sb.appendLine("- عشان كده ECU أقل من GPS بعد فصل بلوتوث ده متوقع وطبيعي، وما معناه أبدًا إن عداد سرعة/كيلومترات العربية خربان.")
+        sb.appendLine("  ECU km < GPS km after a Bluetooth disconnect is EXPECTED and is NOT evidence of a faulty car speedometer/odometer.")
+        sb.appendLine("- المقارنة بين ECU وGPS كنسبة فرق صحيحة بس في فترات ما فيها فصل بلوتوث.")
+        sb.appendLine("  Only compare ECU vs GPS as a % difference over periods with NO Bluetooth disconnect.")
+        if (trip.samples.isEmpty() && trip.gpsPoints.isNotEmpty())
+            sb.appendLine("- الرحلة دي GPS فقط: البلوتوث ما كان مربوط أصلًا، فمسافة ECU صفر لأن ما في قراية كمبيوتر، لا لأن العربية ما مشت.")
+        sb.appendLine("المسافة ECU (أثناء ربط البلوتوث بس)/Distance ECU (Bluetooth-connected time only): ${"%.1f".format(trip.distanceKm)} km")
+        if (trip.gpsPoints.isNotEmpty()) {
+            val comparable = trip.disconnects.isEmpty() && trip.distanceKm > 0.5
+            val diff = if (comparable)
+                " (فرق/diff ${"%+.1f".format((trip.gpsDistanceKm - trip.distanceKm) / trip.distanceKm * 100)}% — ما في فصل بلوتوث، المقارنة صحيحة/no disconnect, comparison valid)"
+            else if (trip.disconnects.isNotEmpty())
+                " (في فصل بلوتوث في الرحلة: الفرق متوقع وما يتحسب نسبة عطل/disconnect present: difference expected, do NOT treat as a fault %)"
+            else ""
+            sb.appendLine("المسافة GPS (مستقلة، تستمر مع فصل البلوتوث)/Distance GPS (independent, continues during Bluetooth disconnect): ${"%.1f".format(trip.gpsDistanceKm)} km$diff — نقاط مسار/trackpoints: ${trip.gpsPoints.size}")
+            sb.appendLine("سرعة قصوى GPS/Max GPS speed: ${"%.0f".format(trip.gpsMaxSpeed)} km/h — قصوى ECU: ${trip.maxSpeed} km/h")
+        } else sb.appendLine("GPS: لا نقاط مسار في هذه الرحلة/No GPS trackpoints")
+        sb.appendLine("المسافة المدمجة (بدون ازدواج)/Merged distance (no double counting): ${"%.2f".format(trip.mergedDistanceKm)} km = كمبيوتر/ECU ${"%.2f".format(trip.ecuSegmentKm)} km (بلوتوث متصل) + GPS ${"%.2f".format(trip.gpsSegmentKm)} km (بلوتوث فاصل بس)")
+        sb.appendLine("مدى الوقود وTrip A بينقصوا بالمسافة المدمجة دي، فالمشي بالGPS والبلوتوث فاصل بيخصم من المدى برضو.")
+        sb.appendLine("Fuel range and Trip A decrease by this merged distance, so GPS driving during a Bluetooth disconnect also reduces the range.")
+        sb.appendLine("تنبيه GPS: برا في الهواء الطلق مضمون عمليًا، لكن في نفق/قبو/مواقف تحت الأرض ممكن يضعف أو يقطع ومسافته تنقص عن الحقيقي.")
+        sb.appendLine("GPS caveat: practically reliable outdoors, but may weaken/drop in tunnels, basements or underground parking and undercount there.")
+        if (trip.distanceSegments.isNotEmpty()) {
+            val tf2 = SimpleDateFormat("HH:mm:ss", Locale.US)
+            sb.appendLine("أجزاء المسافة بمصدرها/Distance segments by source:")
+            trip.distanceSegments.forEach { s ->
+                sb.appendLine("  ${s.source}: ${tf2.format(Date(s.startMs))} → ${tf2.format(Date(s.endMs))} — ${"%.2f".format(s.km)} km")
+            }
+        }
+        // فترات فصل البلوتوث بزمنها ومسافة GPS خلالها
+        if (trip.disconnects.isNotEmpty()) {
+            val tf = SimpleDateFormat("HH:mm:ss", Locale.US)
+            sb.appendLine("فترات فصل البلوتوث/Bluetooth disconnect periods: ${trip.disconnects.size}")
+            trip.disconnects.forEachIndexed { i, p ->
+                val endTxt = if (p.endMs > 0) tf.format(Date(p.endMs)) else "لسه فاصل/still disconnected"
+                val durSec = ((if (p.endMs > 0) p.endMs else System.currentTimeMillis()) - p.startMs) / 1000
+                sb.appendLine("  ${i + 1}) ${tf.format(Date(p.startMs))} → $endTxt (${durSec}s) — GPS خلال الفصل/GPS during disconnect: ${"%.2f".format(p.gpsKmDuring)} km — ECU خلال الفصل: 0 km (متوقفة بالفصل، لا عطل عداد)")
+            }
+        } else sb.appendLine("فترات فصل البلوتوث/Bluetooth disconnect periods: لا يوجد/none")
+        // عدادات العربية والعداد الداخلي والفجوات
+        sb.appendLine("عداد الكيلومترات من الكمبيوتر 01A6/Odometer from ECU (PID 01A6): " +
+            (ExtraData.odometerKm?.let { "%.1f km".format(it) }
+                ?: if (ExtraData.odoProbed) "العربية ما ردت عليه (برادو 2006 غالبًا ما بيعرضه)/ECU did not reply (2006 Prado usually does not expose it)"
+                else "لسه ما اتجرب/not probed yet"))
+        sb.appendLine("مسافة من مسح الأعطال 0131/Distance since codes cleared (PID 0131): " +
+            (ExtraData.distSinceClearKm?.let { "%.0f km (يتصفر عند مسح الأعطال، ما هو العداد الكلي/resets on code clear, NOT total odometer)".format(it) } ?: "--"))
+        sb.appendLine("مسافة ولمبة المكينة شغالة 0121/Distance with MIL on (PID 0121): " +
+            (ExtraData.distMilKm?.let { "%.0f km".format(it) } ?: "--"))
+        sb.appendLine("العداد الداخلي المتراكم (سرعة/GPS، محفوظ دائمًا)/Internal accumulated odometer (speed/GPS, always saved): ${"%.1f".format(ExtraData.internalOdoKm)} km")
+        if (ExtraData.untrackedKmTotal > 0)
+            sb.appendLine("مسافة غير متتبعة مكتشفة من فرق عداد العربية (مشي والتطبيق مقفول/فاصل)/Untracked distance detected from car counter delta (driven with app closed/disconnected): مجموع/total ${"%.1f".format(ExtraData.untrackedKmTotal)} km، آخر فجوة/last gap ${"%.1f".format(ExtraData.lastGapKm)} km")
+        val avgL100 = if (trip.distanceKm > 0.5) trip.fuelLiters / trip.distanceKm * 100 else 0.0
+        sb.appendLine("وقود تقديري من MAF/Fuel est. from MAF: ${"%.2f".format(trip.fuelLiters)} L — ${"%.1f".format(avgL100)} L/100km — ${if (avgL100 > 0) "%.1f".format(100 / avgL100) else "--"} km/L")
         sb.appendLine("سرعة قصوى/Max speed: ${trip.maxSpeed} km/h — متوسط/Avg: ${"%.0f".format(trip.avgSpeed)} km/h")
         sb.appendLine("RPM أقصى/Max RPM: ${trip.maxRpm} — حرارة قصوى/Max coolant: ${trip.maxCoolant}°C")
         sb.appendLine("مرات التدوير/Engine starts: ${trip.starts}")
@@ -255,18 +488,10 @@ object TripAnalysis {
         sb.appendLine("تحليل محلي/Local analysis:")
         localFindings(trip).forEach { sb.appendLine("- $it") }
         sb.appendLine()
+        sb.appendLine()
+        sb.append(ConnDiag.toText())
         sb.appendLine("يا Muse حلّل البيانات دي وقول لي المشكلة وين وأعمل شنو بالترتيب.")
-        sb.appendLine("المنحنيات JSON: كل عيّنة [tSec, rpm, speedKmh, coolantC, mafGs, stft%, ltft%, throttle%, volt]")
-        // تقليل العيّنات للمشاركة: كل 5 ثوانٍ كحد أقصى ~720 عيّنة/ساعة
-        val step = maxOf(1, trip.samples.size / 720)
-        val arr = JSONArray()
-        trip.samples.filterIndexed { i, _ -> i % step == 0 }.forEach { s ->
-            arr.put(JSONArray().put(s.tSec).put(s.rpm).put(s.speed).put(s.coolant)
-                .put(Math.round(s.maf * 100) / 100.0).put(Math.round(s.stft * 10) / 10.0)
-                .put(Math.round(s.ltft * 10) / 10.0).put(Math.round(s.throttle * 10) / 10.0)
-                .put(s.volt))
-        }
-        sb.append(arr.toString())
+        sb.appendLine("المنحنيات والمسار والبيانات الخام كلها في نفس هذا الملف (CSV/GPX/JSON) — بدون نسخ ولصق.")
         return sb.toString()
     }
 }

@@ -3,10 +3,19 @@ package com.benprado.obd
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.Context
+import android.os.Build
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.InetSocketAddress
-import java.net.Socket
 import java.util.UUID
 import kotlin.concurrent.thread
 
@@ -26,9 +35,17 @@ data class PradoState(
     val dtcChecked: Boolean = false
 )
 
+/** مراحل الاتصال اللحظية المعروضة في النافذة المنبثقة (مثل Car Scanner). */
+enum class ConnPhase {
+    IDLE, SCANNING, FOUND, CONNECTING_ADAPTER, ADAPTER_CONNECTED,
+    CONNECTING_ECU, ECU_CONNECTED, FAILED, DISCONNECTED, RECONNECTING
+}
+data class ConnEvent(val phase: ConnPhase, val detail: String, val atMs: Long = System.currentTimeMillis())
+
 interface ElmTransport {
     val name: String
-    fun send(cmd: String): String
+    val dead: Boolean get() = false
+    fun send(cmd: String, timeoutMs: Long = 2500): String
     fun close()
 }
 
@@ -39,12 +56,14 @@ class StreamElmTransport(
     private val closer: () -> Unit
 ) : ElmTransport {
     @Synchronized
-    override fun send(cmd: String): String {
+    override fun send(cmd: String, timeoutMs: Long): String {
+        // تفريغ أي بقايا رد سابق حتى لا تختلط القراءات
+        runCatching { while (input.available() > 0) input.read(ByteArray(512)) }
         output.write((cmd + "\r").toByteArray(Charsets.US_ASCII))
         output.flush()
         val sb = StringBuilder()
         val buf = ByteArray(512)
-        val deadline = System.currentTimeMillis() + 2500
+        val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             if (input.available() > 0) {
                 val n = input.read(buf)
@@ -53,12 +72,303 @@ class StreamElmTransport(
                     sb.append(s)
                     if (s.contains(">")) break
                 }
-            } else Thread.sleep(12)
+            } else Thread.sleep(2)
         }
         return sb.toString().replace(">", "").trim()
     }
 
     override fun close() = runCatching { closer() }.let { }
+}
+
+
+/**
+ * نقل ELM327 عبر BLE GATT: اكتشاف خدمات ELM الشائعة
+ * (FFF0/FFE0/18F0/Nordic UART) أو أي خاصية كتابة+إشعار.
+ */
+@SuppressLint("MissingPermission")
+class BleElmTransport(
+    context: Context, device: BluetoothDevice,
+    private val onPhase: (String) -> Unit = {}
+) : ElmTransport {
+    override val name: String = "BLE (${runCatching { device.name }.getOrNull() ?: device.address})"
+    init {
+        val typeTxt = when (runCatching { device.type }.getOrDefault(0)) {
+            BluetoothDevice.DEVICE_TYPE_LE -> "LE only (2)"
+            BluetoothDevice.DEVICE_TYPE_CLASSIC -> "CLASSIC only (1)"
+            BluetoothDevice.DEVICE_TYPE_DUAL -> "DUAL classic+LE (3)"
+            else -> "unknown (0)"
+        }
+        val bondTxt = when (runCatching { device.bondState }.getOrDefault(0)) {
+            BluetoothDevice.BOND_BONDED -> "BONDED (paired)"
+            BluetoothDevice.BOND_BONDING -> "BONDING"
+            else -> "NONE (no pairing)"
+        }
+        ConnDiag.setDevice(runCatching { device.name }.getOrNull() ?: "", device.address, typeTxt, bondTxt)
+        ConnDiag.event("ble_connect_gatt", "TRANSPORT_LE direct, no pairing/createBond, device=${device.address} type=$typeTxt bond=$bondTxt")
+    }
+    private val lock = Object()
+    private val buffer = StringBuilder()
+    @Volatile private var ready = false
+    @Volatile private var failed: String? = null
+    @Volatile private var discoveredAt = 0L
+    @Volatile private var mtu = 23
+    @Volatile private var discoverStarted = false
+    @Volatile private var needsDrain = false
+    private val notifyQueue = java.util.ArrayDeque<BluetoothGattCharacteristic>()
+    @Volatile private var descriptorToken = 0
+    override val dead: Boolean get() = failed != null
+    private var writeChar: BluetoothGattCharacteristic? = null
+    private var notifyChar: BluetoothGattCharacteristic? = null
+
+    private fun fail(msg: String) { synchronized(lock) { if (failed == null) failed = msg; lock.notifyAll() } }
+    private fun markReady() { synchronized(lock) { ready = true; lock.notifyAll() } }
+
+    private val callback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            when {
+                newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS -> {
+                    ConnDiag.attemptStage("GATT_CONNECTED", "status=$status")
+                    ConnDiag.event("gatt_connected", "status=$status newState=$newState")
+                    onPhase(if (S.arabic) "وصلنا للقطعة — جاري تجهيز الاتصال…" else "Adapter reached — preparing connection…")
+                    // مسار برنامج الفحص الناجح على الشاشة الحقيقية حرفيًا:
+                    // MTU 512، بدون requestConnectionPriority (الأولوية العالية
+                    // مع MTU في v23/v24 مشتبه فيها مع الشاشة الصينية/الكلون)،
+                    // اكتشاف بعد رد MTU أو بعد 1.5 ثانية.
+                    val asked = runCatching { gatt.requestMtu(512) }.getOrDefault(false)
+                    ConnDiag.setMtu(512, mtu); ConnDiag.event("mtu_request", "requestMtu(512) accepted=$asked")
+                    thread(name = "ble-mtu-wait") {
+                        Thread.sleep(if (asked) 1500 else 300); startDiscover(gatt)
+                    }
+                }
+                newState == BluetoothProfile.STATE_DISCONNECTED -> {
+                    ConnDiag.event("gatt_disconnected", "status=$status newState=$newState")
+                    fail("BLE disconnected (GATT status $status" +
+                        if (status == 133) " — خطأ 133 الشائع، إعادة محاولة" else ")")
+                }
+                status != BluetoothGatt.GATT_SUCCESS -> {
+                    ConnDiag.event("gatt_error", "status=$status newState=$newState")
+                    fail("BLE connection error (GATT status $status)")
+                }
+            }
+        }
+        override fun onMtuChanged(gatt: BluetoothGatt, mtuValue: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS && mtuValue > 23) mtu = mtuValue
+            ConnDiag.setMtu(512, mtu); ConnDiag.event("mtu_changed", "mtu=$mtuValue status=$status actual=$mtu")
+            onPhase(if (S.arabic) "جاري تجهيز الاتصال بالقطعة…" else "Preparing adapter connection…")
+            startDiscover(gatt)
+        }
+        private fun startDiscover(gatt: BluetoothGatt) {
+            synchronized(lock) { if (discoverStarted) return; discoverStarted = true }
+            if (!runCatching { gatt.discoverServices() }.getOrDefault(false)) {
+                synchronized(lock) { discoverStarted = false }
+                thread(name = "ble-disc-retry") {
+                    Thread.sleep(600)
+                    synchronized(lock) { if (discoverStarted) return@thread; discoverStarted = true }
+                    if (!runCatching { gatt.discoverServices() }.getOrDefault(false))
+                        fail("BLE discoverServices refused by phone")
+                }
+            }
+        }
+        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            ConnDiag.event("services_discovered", "status=$status count=${gatt.services.size}")
+            if (status != BluetoothGatt.GATT_SUCCESS) { fail("BLE services failed (status $status)"); return }
+            // أزواج ELM327 BLE المعروفة أولًا (كتابة/إشعار من نفس الخدمة)
+            val knownPairs = listOf(
+                "fff2" to "fff1", "ffe1" to "ffe1", "2af1" to "2af0",
+                "6e400002" to "6e400003", "ae01" to "ae02", "fff1" to "fff1"
+            )
+            val all = gatt.services.flatMap { it.characteristics }
+            fun find(short: String) = all.firstOrNull { it.uuid.toString().lowercase().contains(short) }
+            for ((w, n) in knownPairs) {
+                val wc = find(w); val nc = find(n)
+                if (wc != null && nc != null &&
+                    (wc.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE or
+                        BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0 &&
+                    (nc.properties and (BluetoothGattCharacteristic.PROPERTY_NOTIFY or
+                        BluetoothGattCharacteristic.PROPERTY_INDICATE)) != 0) {
+                    writeChar = wc; notifyChar = nc; break
+                }
+            }
+            if (writeChar == null || notifyChar == null) {
+                // أي خدمة فيها كتابة+إشعار معًا (لا نخلط خدمتين)
+                val preferred = listOf("fff0", "ffe0", "18f0", "6e400001", "fff5", "ae00")
+                val services = gatt.services.sortedBy { svc ->
+                    val u = svc.uuid.toString().lowercase()
+                    val i = preferred.indexOfFirst { u.contains(it) }
+                    if (i < 0) 99 else i
+                }
+                for (svc in services) {
+                    val w = svc.characteristics.firstOrNull {
+                        (it.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE or
+                            BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0 }
+                    val n = svc.characteristics.firstOrNull {
+                        (it.properties and (BluetoothGattCharacteristic.PROPERTY_NOTIFY or
+                            BluetoothGattCharacteristic.PROPERTY_INDICATE)) != 0 }
+                    if (w != null && n != null) { writeChar = w; notifyChar = n; break }
+                }
+            }
+            val nc = notifyChar
+            val svcSummary = gatt.services.joinToString(" ; ") { svc ->
+                svc.uuid.toString() + "[" + svc.characteristics.joinToString(",") { ch ->
+                    ch.uuid.toString() + "(props=0x" + ch.properties.toString(16) + ")"
+                } + "]"
+            }
+            if (writeChar != null && nc != null) ConnDiag.setBleSelection(
+                svcSummary, writeChar!!.service.uuid.toString(), writeChar!!.uuid.toString(),
+                nc.service.uuid.toString(), nc.uuid.toString())
+            else ConnDiag.event("ble_no_pair", "services=$svcSummary")
+            if (writeChar == null || nc == null) {
+                fail("BLE: no write/notify characteristic in ${gatt.services.size} services"); return
+            }
+            onPhase(if (S.arabic) "القطعة جاهزة — جاري التهيئة…" else "Adapter ready — initializing…")
+            discoveredAt = System.currentTimeMillis()
+            // زي برنامج الفحص الناجح: تفعيل كل قنوات الإشعار في خدمة الكتابة
+            // بالتسلسل واحد واحد (المختارة أولًا)، لا قناة واحدة بس — بعض
+            // القطع الكلون ترد على قناة إشعار غير المتوقعة.
+            val wc = writeChar!!
+            val toEnable = mutableListOf(nc)
+            all.filter { ch ->
+                ch != nc && ch.service.uuid == wc.service.uuid &&
+                    (ch.properties and (BluetoothGattCharacteristic.PROPERTY_NOTIFY or
+                        BluetoothGattCharacteristic.PROPERTY_INDICATE)) != 0
+            }.forEach { toEnable.add(it) }
+            synchronized(lock) { notifyQueue.clear(); notifyQueue.addAll(toEnable) }
+            enableNextNotify(gatt)
+        }
+        private fun enableNextNotify(gatt: BluetoothGatt) {
+            val ch = synchronized(lock) { notifyQueue.poll() }
+            if (ch == null) {
+                onPhase(if (S.arabic) "القطعة جاهزة — جاري التهيئة…" else "Adapter ready — initializing…")
+                markReady(); return
+            }
+            runCatching { gatt.setCharacteristicNotification(ch, true) }
+            val cccd = ch.getDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"))
+            if (cccd == null) { enableNextNotify(gatt); return }
+            val indicate = (ch.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0 &&
+                (ch.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) == 0
+            val value = if (indicate) BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                        else BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            val ok = runCatching {
+                if (Build.VERSION.SDK_INT >= 33) gatt.writeDescriptor(cccd, value) == BluetoothGatt.GATT_SUCCESS
+                else {
+                    @Suppress("DEPRECATION") cccd.value = value
+                    @Suppress("DEPRECATION") gatt.writeDescriptor(cccd)
+                }
+            }.getOrDefault(false)
+            if (!ok) {
+                thread(name = "ble-cccd-next") { Thread.sleep(300); enableNextNotify(gatt) }
+            } else {
+                // قاطع أمان: CCCD علّق بدون رد 3 ثوانٍ = كمّل للتالي زي الفحص
+                val token = ++descriptorToken
+                thread(name = "ble-cccd-watch") {
+                    Thread.sleep(3000)
+                    if (!ready && token == descriptorToken) enableNextNotify(gatt)
+                }
+            }
+        }
+        override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            ConnDiag.event("cccd_write", "char=${descriptor.characteristic.uuid} status=$status")
+            descriptorToken++ // إلغاء قاطع الأمان
+            enableNextNotify(gatt)
+        }
+        @Deprecated("deprecated in API 33")
+        override fun onCharacteristicChanged(gatt: BluetoothGatt, ch: BluetoothGattCharacteristic) {
+            @Suppress("DEPRECATION") onData(ch.value)
+        }
+        override fun onCharacteristicChanged(gatt: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) {
+            onData(value)
+        }
+        private fun onData(bytes: ByteArray?) {
+            if (bytes == null) return
+            synchronized(lock) {
+                buffer.append(String(bytes, Charsets.US_ASCII))
+                lock.notifyAll()
+            }
+        }
+    }
+
+    // TRANSPORT_LE صريح: بدونها قد يحاول أندرويد GATT فوق الكلاسيك فيفشل/يعلّق
+    private val gatt: BluetoothGatt =
+        if (Build.VERSION.SDK_INT >= 23)
+            device.connectGatt(context.applicationContext, false, callback, BluetoothDevice.TRANSPORT_LE)
+        else device.connectGatt(context.applicationContext, false, callback)
+
+    fun awaitReady(timeoutMs: Long) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        synchronized(lock) {
+            while (!ready && failed == null && System.currentTimeMillis() < deadline) {
+                // CCCDs لم تخلص خلال 8 ثوانٍ بعد اكتشاف الخدمات: جرّب رغم ذلك
+                if (discoveredAt > 0 && writeChar != null &&
+                    System.currentTimeMillis() - discoveredAt > 8000) ready = true
+                else lock.wait(200)
+            }
+        }
+        ConnDiag.event("ble_await_ready", "ready=$ready failed=$failed mtu=$mtu")
+        if (!ready) { close(); throw java.io.IOException(failed ?: "BLE timeout — القطعة لم ترد") }
+        ConnDiag.attemptStage("BLE_READY", "mtu=$mtu write=${writeChar?.uuid} notify=${notifyChar?.uuid}")
+    }
+
+    @Synchronized
+    override fun send(cmd: String, timeoutMs: Long): String {
+        val wc = writeChar ?: throw java.io.IOException("BLE not ready")
+        if (failed != null) throw java.io.IOException(failed)
+        // طلب سابق خلص بدون علامة الجاهزية: ردّه المتأخر ممكن يوصل هسي
+        // ويتلخبط مع الطلب ده. صرّفه الأول: استنى العلامة أو هدوء قصير.
+        if (needsDrain) {
+            val drainDeadline = System.currentTimeMillis() + 250
+            synchronized(lock) {
+                while (!buffer.contains(">") && failed == null &&
+                    System.currentTimeMillis() < drainDeadline) lock.wait(8)
+            }
+            needsDrain = false
+        }
+        synchronized(lock) { buffer.setLength(0) }
+        val bytes = (cmd + "\r").toByteArray(Charsets.US_ASCII)
+        val chunkSize = maxOf(20, mtu - 3)
+        var off = 0
+        while (off < bytes.size) {
+            val chunk = bytes.copyOfRange(off, minOf(bytes.size, off + chunkSize))
+            var ok = false
+            for (tryNo in 0 until 6) {          // GATT busy: أعد المحاولة بدل الفشل الفوري
+                ok = runCatching {
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        val type = if ((wc.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0)
+                            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                        else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        gatt.writeCharacteristic(wc, chunk, type) == BluetoothGatt.GATT_SUCCESS
+                    } else {
+                        @Suppress("DEPRECATION") wc.value = chunk
+                        wc.writeType = if ((wc.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0)
+                            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                        else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        @Suppress("DEPRECATION") gatt.writeCharacteristic(wc)
+                    }
+                }.getOrDefault(false)
+                if (ok) break
+                Thread.sleep(25)
+            }
+            if (!ok) { ConnDiag.event("ble_write_failed", "cmd=$cmd"); throw java.io.IOException("BLE write failed ($cmd)") }
+            off += chunk.size
+            if (off < bytes.size) Thread.sleep(30)
+        }
+        val deadline = System.currentTimeMillis() + timeoutMs
+        synchronized(lock) {
+            while (!buffer.contains(">") && failed == null && System.currentTimeMillis() < deadline) {
+                lock.wait(8)
+            }
+            if (failed != null && buffer.isEmpty()) throw java.io.IOException(failed)
+            if (!buffer.contains(">")) needsDrain = true
+            return buffer.toString().replace(">", "").trim()
+        }
+    }
+
+    override fun close() {
+        runCatching { // مسح كاش GATT القديم — علاج معروف لخطأ 133 المتكرر
+            gatt.javaClass.getMethod("refresh").invoke(gatt)
+        }
+        runCatching { gatt.disconnect() }
+        runCatching { gatt.close() }
+    }
 }
 
 /**
@@ -69,75 +379,179 @@ object ObdHub {
     @Volatile var state = PradoState(); private set
     @Volatile private var transport: ElmTransport? = null
     @Volatile private var running = false
+    @Volatile private var generation = 0
     private var worker: Thread? = null
     var listener: ((PradoState) -> Unit)? = null
+    @Volatile var connPhase: ConnPhase = ConnPhase.IDLE; private set
+    @Volatile var connDetail: String = ""; private set
+    @Volatile var connLog: List<ConnEvent> = emptyList(); private set
+    var connListener: ((ConnPhase, String) -> Unit)? = null
+
+    fun publishConn(phase: ConnPhase, detail: String = "") {
+        // لا رسائل تقنية للمستخدم أبدًا (socket/read failed/GATT…)
+        val clean = if (detail.contains("socket", true) || detail.contains("read failed", true) ||
+                detail.contains("read ret", true) || detail.contains("rfcomm", true) ||
+                detail.contains("classic", true) || detail.contains("GATT", true))
+            if (S.arabic) "انقطع الاتصال — إعادة اتصال تلقائية…" else "Connection lost — reconnecting…"
+        else detail
+        if (phase == connPhase && clean == connDetail) return
+        connPhase = phase; connDetail = clean
+        if (clean.isNotBlank() && connLog.lastOrNull()?.detail != clean)
+            connLog = (connLog + ConnEvent(phase, clean)).takeLast(30)
+        connListener?.invoke(phase, clean)
+    }
+    fun clearConnLog() { connLog = emptyList() }
 
     private fun publish(s: PradoState) {
         state = s
         listener?.invoke(s)
     }
 
-    fun stop() {
+    fun stop(userInitiated: Boolean = false) {
+        val wasActive = running || transport != null
+        generation++   // أي عامل قديم يموت ولا ينافس اتصالًا جديدًا
         running = false
         transport?.close(); transport = null
         worker?.interrupt(); worker = null
-        TripRecorder.onDisconnected()
-        publish(PradoState())
+        if (userInitiated) TripRecorder.finalizeCurrent() else TripRecorder.onDisconnected()
+        publish(if (userInitiated) PradoState()
+                else state.copy(statusCode = StatusCode.DISCONNECTED, connected = false))
+        if (userInitiated || wasActive)
+            publishConn(ConnPhase.DISCONNECTED, if (userInitiated) "قطع الاتصال يدويًا" else "")
     }
 
-    fun connectWifi(host: String = "192.168.0.10", port: Int = 35000) {
+    /**
+     * حلقة اتصال عامة فوق أي وسيلة نقل (واي فاي/بلوتوث/اختبار).
+     * create يُستدعى عند كل محاولة، فإعادة الاتصال التلقائية تعمل بنفس المنطق.
+     */
+    fun connectWithTransport(label: String, create: () -> ElmTransport) {
+        ConnDiag.transportType = label
         stop()
         running = true
-        publish(PradoState(StatusCode.CONNECTING_WIFI, "$host:$port"))
-        worker = thread(name = "benprado-wifi") {
+        val gen = ++generation
+        publish(state.copy(statusCode = StatusCode.CONNECTING_WIFI, connected = false, detail = label)); publishConn(ConnPhase.CONNECTING_ADAPTER, label)
+        worker = thread(name = "benprado-conn") {
             var attempt = 0
-            while (running) {
+            while (running && gen == generation) {
+                ConnDiag.attemptStart(label, "generic transport")
                 try {
-                    val s = Socket()
-                    s.connect(InetSocketAddress(host, port), 5000)
-                    s.soTimeout = 3000
-                    s.tcpNoDelay = true
+                    val t = create()
                     attempt = 0
-                    startPolling(StreamElmTransport("Wi-Fi ELM327", s.inputStream, s.outputStream) { s.close() })
+                    startPolling(t, gen)
+                    ConnDiag.attemptEnd(true, "polling ended cleanly")
                 } catch (e: Exception) {
-                    if (!running) break
+                    ConnDiag.attemptEnd(false, e.message ?: e.javaClass.simpleName)
+                    if (!running || gen != generation) break
                     attempt++
-                    publish(PradoState(StatusCode.RECONNECTING, "Wi-Fi #$attempt"))
-                    if (!sleepQuiet(3000)) break
+                    publish(state.copy(statusCode = StatusCode.RECONNECTING, connected = false, detail = label))
+                    publishConn(ConnPhase.RECONNECTING,
+                        if (S.arabic) "انقطع الاتصال — إعادة اتصال تلقائية…" else "Connection lost — reconnecting…")
+                    if (!sleepQuiet(minOf(30000L, 3000L shl minOf(attempt - 1, 3)))) break
                 }
             }
         }
     }
 
+    /**
+     * اتصال BLE GATT فقط — لا كلاسيك ولا اقتران أبدًا. مسار برنامج الفحص
+     * الناجح على شاشة PRADO: اتصال مباشر بجهاز جديد من العنوان، بدون شرط
+     * مسح قبل الاتصال (المسح المفلتر قبل كل محاولة في v22-v24 ممكن يمنع
+     * الدخول نهائيًا لو القطعة ما أعلنت أو الشاشة رفضت الفلتر).
+     * المسح مساعد بس بعد فشل مباشر، وما يمنع محاولة اتصال أبدًا.
+     * إعادة محاولة سريعة أولًا 1.5/3/6 ثوانٍ زي الفحص، ثم تراجع أهدأ.
+     */
     @SuppressLint("MissingPermission")
-    fun connectBluetooth(device: BluetoothDevice) {
+    fun connectBle(context: Context, device: BluetoothDevice) {
+        ConnDiag.beginSession(context, "BLE GATT (TRANSPORT_LE, no classic, no pairing)")
+        ConnDiag.setDevice(safeName(device), device.address, "", "")
         stop()
         running = true
-        publish(PradoState(StatusCode.CONNECTING_BT, safeName(device)))
-        worker = thread(name = "benprado-bt") {
-            var attempt = 0
-            while (running) {
+        val gen = ++generation
+        publish(state.copy(statusCode = StatusCode.CONNECTING_BT, connected = false,
+            detail = "BLE ${safeName(device)}"))
+        publishConn(ConnPhase.CONNECTING_ADAPTER,
+            if (S.arabic) "جاري الاتصال بالقطعة…" else "Connecting to adapter…")
+        val appCtx = context.applicationContext
+        val address = device.address
+        worker = thread(name = "benprado-ble") {
+            var failures = 0
+            while (running && gen == generation) {
+                val attemptStart = System.currentTimeMillis()
+                ConnDiag.attemptStart("BLE GATT", "device=${safeName(device)} $address failuresBefore=$failures")
                 try {
-                    val uuid = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
-                    val sock = try {
-                        device.createRfcommSocketToServiceRecord(uuid)
-                    } catch (_: Exception) {
-                        device.createInsecureRfcommSocketToServiceRecord(uuid)
+                    runCatching { BluetoothAdapter.getDefaultAdapter()?.cancelDiscovery() }
+                    // بعد أول فشل: مسح قصير غير مفلتر يصحّي الشاشة/القطعة،
+                    // لكن نتصل مباشرة سواء ظهرت في المسح أو ما ظهرت.
+                    if (failures > 0) {
+                        val scanned = scanForAdapter(address, 4000)
+                        ConnDiag.event("ble_scan_assist", "found=${scanned != null} (scan never blocks direct connect)")
                     }
-                    BluetoothAdapter.getDefaultAdapter()?.cancelDiscovery()
-                    sock.connect()
-                    attempt = 0
-                    startPolling(
-                        StreamElmTransport("Bluetooth (${safeName(device)})", sock.inputStream, sock.outputStream) { sock.close() }
-                    )
+                    if (!running || gen != generation) break
+                    val fresh = runCatching {
+                        BluetoothAdapter.getDefaultAdapter()?.getRemoteDevice(address)
+                    }.getOrNull() ?: device
+                    publishConn(ConnPhase.CONNECTING_ADAPTER,
+                        if (S.arabic) "جاري الاتصال بالقطعة…" else "Connecting to adapter…")
+                    val t = BleElmTransport(appCtx, fresh) { detail ->
+                        if (gen == generation) publishConn(ConnPhase.CONNECTING_ADAPTER, detail)
+                    }
+                    t.awaitReady(15000)
+                    startPolling(t, gen)
+                    ConnDiag.attemptEnd(true, "polling ended cleanly")
                 } catch (e: Exception) {
-                    if (!running) break
-                    attempt++
-                    publish(PradoState(StatusCode.RECONNECTING, "Bluetooth #$attempt"))
-                    if (!sleepQuiet(3000)) break
+                    val backoffPreview = when (if (System.currentTimeMillis() - attemptStart > 20000) 1 else failures + 1) {
+                        1 -> 1500L; 2 -> 3000L; 3 -> 6000L; 4 -> 12000L; 5 -> 20000L; else -> 30000L
+                    }
+                    ConnDiag.attemptEnd(false, e.message ?: e.javaClass.simpleName, backoffPreview)
+                    if (!running || gen != generation) break
+                    // اتصال عاش 20 ثانية+ ثم فصل: نبدأ التراجع من الأول
+                    failures = if (System.currentTimeMillis() - attemptStart > 20000) 1
+                               else failures + 1
+                    publish(state.copy(statusCode = StatusCode.RECONNECTING, connected = false,
+                        detail = "BLE ${safeName(device)}"))
+                    publishConn(ConnPhase.RECONNECTING,
+                        if (S.arabic) "انقطع الاتصال — إعادة اتصال تلقائية…"
+                        else "Connection lost — reconnecting…")
+                    val backoff = when (failures) {
+                        1 -> 1500L; 2 -> 3000L; 3 -> 6000L; 4 -> 12000L; 5 -> 20000L; else -> 30000L
+                    }
+                    if (!sleepQuiet(backoff)) break
                 }
             }
         }
+    }
+
+    /** مسح BLE محدد بعنوان القطعة؛ يرجع الجهاز الحي أو null عند المهلة. */
+    @SuppressLint("MissingPermission")
+    private fun scanForAdapter(address: String, timeoutMs: Long): BluetoothDevice? {
+        val scanner = runCatching {
+            BluetoothAdapter.getDefaultAdapter()?.bluetoothLeScanner
+        }.getOrNull() ?: return runCatching {
+            BluetoothAdapter.getDefaultAdapter()?.getRemoteDevice(address)
+        }.getOrNull()
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val found = arrayOfNulls<BluetoothDevice>(1)
+        val cb = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult) {
+                if (result.device.address == address) {
+                    found[0] = result.device; latch.countDown()
+                }
+            }
+            override fun onScanFailed(errorCode: Int) { latch.countDown() }
+        }
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+        // بدون فلتر عنوان: بعض الشاشات الصينية ترفض/تتجاهل المسح المفلتر
+        val started = runCatching { scanner.startScan(null, settings, cb) }.isSuccess
+        if (!started) return null
+        try {
+            latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } finally {
+            runCatching { scanner.stopScan(cb) }
+        }
+        return found[0]
     }
 
     private fun sleepQuiet(ms: Long): Boolean =
@@ -146,53 +560,182 @@ object ObdHub {
     @SuppressLint("MissingPermission")
     fun safeName(d: BluetoothDevice): String = runCatching { d.name }.getOrNull() ?: d.address
 
-    private fun startPolling(t: ElmTransport) {
+    /** إرسال مع تسجيل تشخيصي (تهيئة/بروتوكول فقط، لا قراءات المشي). */
+    private fun diagSend(t: ElmTransport, cmd: String, timeoutMs: Long): String {
+        val t0 = System.currentTimeMillis()
+        return try {
+            val r = t.send(cmd, timeoutMs)
+            ConnDiag.at(cmd, r, System.currentTimeMillis() - t0)
+            r
+        } catch (e: Exception) {
+            ConnDiag.at(cmd, "", System.currentTimeMillis() - t0, e.message ?: e.javaClass.simpleName)
+            throw e
+        }
+    }
+
+    private fun startPolling(t: ElmTransport, gen: Int) {
         transport = t
         try {
-            t.send("ATZ"); Thread.sleep(350)
-            listOf("ATE0", "ATL0", "ATS0", "ATH0", "ATSP0").forEach { t.send(it); Thread.sleep(120) }
+            publishConn(ConnPhase.CONNECTING_ADAPTER, "${t.name} — تهيئة ELM327 (ATZ)")
+            // ATZ بصبر زي برنامج الفحص الناجح: إعادة إرسال بفواصل لحدي ~15 ثانية،
+            // القطعة الكلون ممكن تتأخر أول مرة. الاتصال الناجح أهم من السرعة.
+            var elmReply = ""
+            for (delayMs in listOf(400L, 2100L, 2500L, 4000L, 5000L)) {
+                if (!running || gen != generation) throw java.io.IOException("stopped")
+                Thread.sleep(delayMs)
+                elmReply = runCatching { diagSend(t, "ATZ", 2500) }.getOrDefault("")
+                if (elmReply.contains("ELM", true) || elmReply.isNotBlank()) break
+            }
+            if (elmReply.isBlank())
+                throw java.io.IOException("متصل بالقطعة لكنها لم ترد على ATZ — أطفئ/شغّل السويتش وأعد تركيب القطعة")
+            publishConn(ConnPhase.ADAPTER_CONNECTED,
+                "${t.name}: " + elmReply.replace(Regex("\\s+"), " ").take(40))
+            // إعدادات آمنة مجربة (v22/الفحص): ATH1 رؤوس شغالة، ATAT1 توقيت
+            // تكيفي عادي، ATST32 انتظار 200ms. إعدادات v23 العدوانية
+            // (ATH0/ATAT2/ATST0C=48ms) مشتبه فيها: انتظار 48ms ممكن يقتل
+            // تفاوض البروتوكول (SEARCHING) مع الكلون قبل ما ECU يرد،
+            // فما بيخش نهائيًا. السرعة بعد الاتصال بالتنعيم وجدولة خفيفة.
+            listOf("ATE0", "ATL0", "ATS0", "ATH1", "ATAT1", "ATST32").forEach {
+                runCatching { diagSend(t, it, 800) }
+            }
+            ConnDiag.attemptStage("ELM_INITIALIZED", elmReply.replace(Regex("\\s+"), " ").take(80))
+            publishConn(ConnPhase.CONNECTING_ECU, "جاري الاتصال بكمبيوتر السيارة ECU…")
+            val ecuOk = negotiateProtocol(t)
+            if (!ecuOk) throw java.io.IOException(
+                "متصل بالقطعة، لكن كمبيوتر السيارة لم يرد — تأكد السويتش شغال (ON)")
             publish(state.copy(statusCode = StatusCode.CONNECTED, detail = t.name, connected = true))
-            discoverSupported(t)
+            ConnDiag.attemptEcuConnected(ExtraData.protocol)
+            publishConn(ConnPhase.ECU_CONNECTED, "متصل بكمبيوتر السيارة — ${ExtraData.protocol}")
+            // v23: لا اكتشاف/فحص شامل قبل العدادات (كان يحجب البداية ثواني).
+            // الحساسات الإضافية تُكتشف تدريجيًا من الجدولة النادرة أثناء المشي.
+            // ===== حلقة لحظية: العدادات أولًا وتُنشر فور وصولها =====
+            // كل دورة = طلب واحد مجمّع RPM+سرعة (إن دعمه ECU) ثم قيمة ثانوية واحدة
+            // دوّارة. لا نوم بين الدورات، ولا انتظار بقية القيم قبل الرسم.
             var cycle = 0
             var extraIdx = 0
-            while (running && transport === t) {
-                val rpm = readPid(t, "010C") { b -> (b[0] * 256 + b[1]) / 4 } ?: state.rpm
-                val speed = readPid(t, "010D") { b -> b[0] } ?: state.speed
-                val coolant = readPid(t, "0105") { b -> b[0] - 40 } ?: state.coolant
-                val maf = readPid(t, "0110") { b -> (b[0] * 256.0 + b[1]) / 100.0 } ?: state.maf
-                val stft = readPid(t, "0106") { b -> (b[0] - 128) * 100.0 / 128.0 } ?: state.stft
-                val ltft = readPid(t, "0107") { b -> (b[0] - 128) * 100.0 / 128.0 } ?: state.ltft
-                val throttle = readPid(t, "0111") { b -> b[0] * 100.0 / 255.0 } ?: state.throttle
-                val volt = runCatching {
-                    t.send("ATRV").replace(Regex("[^0-9.]"), "").takeIf { it.isNotEmpty() }?.plus("V")
-                }.getOrNull() ?: state.voltage
-                val dtcs = if (cycle % 12 == 0) readDtcs(t) else state.dtcs
-                val next = state.copy(
-                    statusCode = StatusCode.CONNECTED, detail = t.name, connected = true,
-                    rpm = rpm, speed = speed, coolant = coolant, maf = maf,
-                    stft = stft, ltft = ltft, throttle = throttle, voltage = volt,
-                    dtcs = dtcs, dtcChecked = true
-                )
-                publish(next)
-                TripRecorder.onSample(next)
-                // قراءة إضافية دوّارة: 4 PIDs كل دورة من المدعوم فعليًا فقط
-                val sup = ExtraData.supported
-                val pool = ExtraPids.all.filter { sup == null || sup.contains(it.pidByte) }
-                if (pool.isNotEmpty()) {
-                    val vals = ExtraData.values.toMutableMap()
-                    repeat(4) {
-                        val def = pool[extraIdx % pool.size]; extraIdx++
-                        readPid(t, def.code) { b -> def.decode(b) }?.let { vals[def.code] = it }
+            var secondaryIdx = 0
+            var lastSecondaryAt = 0L
+            var lastExtraAt = 0L
+            var lastOdoAt = System.currentTimeMillis() - 15000
+            var odoIdx = 0
+            val odoCodes = listOf("01A6", "0131", "0121")
+            var deadCycles = 0
+            var batchOk: Boolean? = null   // null=لم يُختبر بعد
+            val sup0 = ExtraData.supported
+            val pool = ExtraPids.all.filter {
+                it.code in ExtraData.responded || sup0 == null || sup0.contains(it.pidByte)
+            }
+            val secondary = listOf("0105", "0110", "0106", "0107", "0111", "ATRV")
+            var altSpeed = false
+            while (running && gen == generation && transport === t) {
+                if (t.dead) throw java.io.IOException("BLE disconnected")
+                val cycleStartAt = System.currentTimeMillis()
+                // --- أولوية قصوى: دورات + سرعة، طلب واحد فقط في الدورة ---
+                var rpmRaw: Int? = null
+                var speedRaw: Int? = null
+                if (batchOk != false) {
+                    // طلب CAN مجمّع واحد 010C0D — مهلة أرحم 300ms مع الكلون
+                    val raw = runCatching { t.send("010C0D", 300) }.getOrNull().orEmpty()
+                    if (!raw.contains("ERROR", true) && !raw.contains("UNABLE", true)) {
+                        rpmRaw = parsePidLines(raw, "010C").firstOrNull()
+                            ?.takeIf { it.size >= 2 }?.let { (it[0] * 256 + it[1]) / 4 }
+                        speedRaw = parsePidLines(raw, "010D").firstOrNull()?.firstOrNull()
                     }
-                    ExtraData.values = vals
+                    if (rpmRaw != null && speedRaw != null) batchOk = true
+                    else if (batchOk == null) batchOk = false  // ECU/قطعة لا تدعم التجميع
                 }
-                if (cycle % 40 == 20) runCatching { readToyotaAtf(t) }
+                if (batchOk == false) {
+                    // بديل: طلب واحد متناوب فقط (سرعة، دورات، سرعة...) ونشر فوري،
+                    // بدل طلبين متسلسلين يحجبان بعضهما. السرعة أولًا.
+                    if (altSpeed) {
+                        rpmRaw = readPid(t, "010C", 300) { b -> (b[0] * 256 + b[1]) / 4 }
+                    } else {
+                        speedRaw = readPid(t, "010D", 300) { b -> b[0] }
+                    }
+                    altSpeed = !altSpeed
+                }
+                if (rpmRaw == null && speedRaw == null) {
+                    if (++deadCycles >= 25) throw java.io.IOException("القطعة توقفت عن الرد — إعادة اتصال")
+                } else deadCycles = 0
+                var next = state.copy(
+                    statusCode = StatusCode.CONNECTED, detail = t.name, connected = true,
+                    rpm = rpmRaw ?: state.rpm, speed = speedRaw ?: state.speed
+                )
+                publish(next)                 // رسم فوري بأحدث قيمة، بدون تكديس
+                TripRecorder.onSample(next)
+
+                // --- قيمة ثانوية واحدة كل 3 ثوانٍ فقط، وبينها دورات سرعة كثيرة ---
+                if (System.currentTimeMillis() - lastSecondaryAt >= 3000) {
+                    lastSecondaryAt = System.currentTimeMillis()
+                    when (val code = secondary[secondaryIdx++ % secondary.size]) {
+                    "0105" -> readPid(t, code, 200) { b -> b[0] - 40 }?.let { next = next.copy(coolant = it) }
+                    "0110" -> readPid(t, code, 200) { b -> (b[0] * 256.0 + b[1]) / 100.0 }?.let { next = next.copy(maf = it) }
+                    "0106" -> readPid(t, code, 200) { b -> (b[0] - 128) * 100.0 / 128.0 }?.let { next = next.copy(stft = it) }
+                    "0107" -> readPid(t, code, 200) { b -> (b[0] - 128) * 100.0 / 128.0 }?.let { next = next.copy(ltft = it) }
+                    "0111" -> readPid(t, code, 200) { b -> b[0] * 100.0 / 255.0 }?.let { next = next.copy(throttle = it) }
+                    "ATRV" -> runCatching {
+                        t.send("ATRV", 200).replace(Regex("[^0-9.]"), "").takeIf { it.isNotEmpty() }?.plus("V")
+                    }.getOrNull()?.let { next = next.copy(voltage = it) }
+                    }
+                    if (next != state) publish(next)
+                }
+
+                // --- حساس إضافي واحد كل 8 ثوانٍ (لا يحجب العدادات) ---
+                if (pool.isNotEmpty() && System.currentTimeMillis() - lastExtraAt >= 8000) {
+                    lastExtraAt = System.currentTimeMillis()
+                    val def = pool[extraIdx % pool.size]; extraIdx++
+                    val v = readPid(t, def.code, 250) { b -> def.decode(b) }
+                    if (v != null && v.isFinite()) {
+                        ExtraData.values = ExtraData.values + (def.code to v)
+                        if (def.code !in ExtraData.responded) ExtraData.responded = ExtraData.responded + def.code
+                    }
+                }
+                // عدادات مسافة قراية فقط، واحد كل 20 ثانية بالتناوب:
+                // 01A6 عداد قياسي (أحدث)، 0131 من مسح الأعطال، 0121 لمبة شغالة.
+                // ما في PID تويوتا معروف موثوق لعداد/Trip A/B في برادو 2006،
+                // فما نخترع DID؛ دول + العداد الداخلي وكشف الفجوة البديل.
+                if (System.currentTimeMillis() - lastOdoAt >= 20000) {
+                    lastOdoAt = System.currentTimeMillis()
+                    val code = odoCodes[odoIdx++ % odoCodes.size]
+                    ExtraData.odoProbed = true
+                    val v = readPid(t, code, 400) { b ->
+                        when (code) {
+                            "01A6" -> if (b.size >= 4)
+                                (b[0] * 16777216.0 + b[1] * 65536.0 + b[2] * 256.0 + b[3]) / 10.0
+                                else Double.NaN
+                            else -> if (b.size >= 2) (b[0] * 256 + b[1]).toDouble() else Double.NaN
+                        }
+                    }
+                    if (v != null && v.isFinite() && v >= 0) {
+                        when (code) {
+                            "01A6" -> if (v > 0 && v < 2_000_000) ExtraData.odometerKm = v
+                            "0131" -> ExtraData.distSinceClearKm = v
+                            "0121" -> ExtraData.distMilKm = v
+                        }
+                        ExtraData.values = ExtraData.values + (code to v)
+                        if (code !in ExtraData.responded)
+                            ExtraData.responded = ExtraData.responded + code
+                    }
+                }
+                // فحص الأعطال DTC يدوي فقط لما بندر يدوس فحص في الضبط
+                // (refreshDtcs) — ما في أي فحص دوري/تلقائي في الخلفية.
+                // لا فحص ATF دوري أثناء المشي (كان يحجب ثواني بتغيير الهيدر)
                 cycle++
-                Thread.sleep(120)
+                // v24: إيقاع معتدل مستهدف ~150ms للدورة الأساسية، أخف على
+                // الشاشة والقطعة من مطاردة 90ms، والتنعيم في الواجهة يملأ
+                // ما بين القرايات. لو الطلب نفسه أخد أطول، ما في نوم إضافي.
+                val remainMs = 150L - (System.currentTimeMillis() - cycleStartAt)
+                if (remainMs > 0) Thread.sleep(remainMs)
             }
         } catch (e: Exception) {
+            // فصل أثناء المشوار: الرحلة محفوظة ومفتوحة وتكمل بعد إعادة الربط
             TripRecorder.onDisconnected()
-            if (running) publish(PradoState(StatusCode.RECONNECTING, t.name))
+            if (running && gen == generation) {
+                publish(state.copy(statusCode = StatusCode.RECONNECTING, connected = false, detail = t.name))
+                publishConn(ConnPhase.RECONNECTING,
+                    if (S.arabic) "انقطع الاتصال — إعادة اتصال تلقائية…"
+                    else "Connection lost — reconnecting…")
+            }
             throw e
         } finally {
             t.close()
@@ -224,33 +767,126 @@ object ObdHub {
         }
     }
 
-    /** اكتشاف PIDs المدعومة فعليًا عبر 0100/0120/0140/0160. */
+    /**
+     * تجربة البروتوكولات بالترتيب حتى يرد كمبيوتر العربية على 0100:
+     * تلقائي، ثم CAN بأنواعه، ثم ISO 9141 / KWP (شائعة في برادو 2006 الخليجي)،
+     * ثم J1850. Car Scanner يجربها كلها — وهذا سبب أنه يجيب حساسات أكثر.
+     */
+    private fun negotiateProtocol(t: ElmTransport): Boolean {
+        // ملف Toyota OBD-II/EOBD 2006-2009: CAN 11/500 افتراضيًا ثم البدائل
+        // كل تجربة تتسجل بالترتيب في التقرير: ATSP ورده + فحص 0100 ورده.
+        // برادو 2006 غالبًا CAN 11/500 = بروتوكول 6. الترتيب: المحفوظ الناجح
+        // أولًا مباشرة، وإلا 6 ثم 7،8،9،3،4،5، والباقي (0 تلقائي،1،2,A,B,C) أخيرًا.
+        val saved = ConnDiag.savedProtocol
+        val protos = (listOf(saved, "6", "7", "8", "9", "3", "4", "5", "0", "1", "2", "A", "B", "C")
+            .filter { it.isNotBlank() }).distinct()
+        ConnDiag.event("protocol_order",
+            "saved=${if (saved.isBlank()) "none" else "ATSP$saved"} order=" +
+            protos.joinToString(",") { "ATSP$it" })
+        for (proto in protos) {
+            if (!running) return false
+            val trialStart = System.currentTimeMillis()
+            publishConn(ConnPhase.CONNECTING_ECU, "تجربة بروتوكول ATSP$proto…")
+            ConnDiag.attemptStage("TRYING_PROTOCOL", "ATSP$proto")
+            val atspReply = runCatching { diagSend(t, "ATSP$proto", 1500) }.getOrDefault("")
+            Thread.sleep(150)
+            // SEARCHING البروتوكول بياخد ثواني مع الكلون — مهلة صبورة
+            val timeout = if (proto in listOf("0", "3", "4", "5")) 6000L else 3500L
+            val probeRaw = runCatching { diagSend(t, "0100", timeout) }.getOrDefault("")
+            val bytes = if (probeRaw.contains("UNABLE", true) || probeRaw.contains("ERROR", true))
+                emptyList() else parsePidLines(probeRaw, "0100")
+            ConnDiag.protocolTrial(proto, atspReply, probeRaw, bytes.isNotEmpty(),
+                System.currentTimeMillis() - trialStart)
+            if (bytes.isNotEmpty()) {
+                val atdp = runCatching {
+                    diagSend(t, "ATDP", 1000).replace(Regex("\\s+"), " ").trim()
+                }.getOrDefault("ATSP$proto")
+                val atdpn = runCatching {
+                    diagSend(t, "ATDPN", 1000).replace(Regex("\\s+"), " ").trim()
+                }.getOrDefault("")
+                ExtraData.protocol = atdp
+                ConnDiag.setProtocol(atdp, atdpn)
+                ConnDiag.saveSuccessfulProtocol(proto)
+                ConnDiag.event("protocol_negotiated", "via=ATSP$proto ATDP=$atdp ATDPN=$atdpn")
+                return true
+            }
+        }
+        runCatching { diagSend(t, "ATSP0", 1500) }
+        val atdp = runCatching { diagSend(t, "ATDP", 1000).trim() }.getOrDefault("")
+        val atdpn = runCatching { diagSend(t, "ATDPN", 1000).trim() }.getOrDefault("")
+        ConnDiag.setProtocol(atdp, atdpn)
+        ExtraData.protocol = "AUTO (no ECU reply yet)"
+        return false
+    }
+
+    /**
+     * اكتشاف PIDs المدعومة من كل ECUs (رؤوس متعددة ATH1) وكل النطاقات
+     * 0100..01C0 بدون توقف مبكر — وحدة قد تعلن ما لا تعلنه أخرى.
+     */
     private fun discoverSupported(t: ElmTransport) {
         val found = mutableSetOf<Int>()
         var base = 0x00
-        while (base <= 0x60) {
+        while (base <= 0xC0) {
+            if (!running) return
             val code = "01%02X".format(base)
-            val bytes = readPidRaw(t, code) ?: break
-            if (bytes.size < 4) break
-            for (i in 0 until 32) {
-                val byte = bytes[i / 8]
-                if (byte and (0x80 shr (i % 8)) != 0) found.add(base + i + 1)
+            for (bytes in readPidRawAll(t, code, 1000)) {
+                if (bytes.size < 4) continue
+                for (i in 0 until 32) {
+                    if (bytes[i / 8] and (0x80 shr (i % 8)) != 0) found.add(base + i + 1)
+                }
             }
-            if (base + 0x20 !in found) break
             base += 0x20
         }
         ExtraData.supported = if (found.isEmpty()) null else found
     }
 
-    private fun readPidRaw(t: ElmTransport, pid: String): List<Int>? {
-        val raw = runCatching { t.send(pid) }.getOrNull() ?: return null
-        if (raw.contains("NO DATA", true) || raw.contains("ERROR", true)) return null
-        val hex = raw.uppercase().replace(Regex("[^0-9A-F]"), "")
+    /**
+     * فحص فعلي: جرّب قراءة كل حساس مهم مرة واحدة واعرض ما يرد،
+     * حتى لو لم يُعلن في بتات الدعم (كثير من تويوتا ترد بدون إعلان).
+     * سبب عدم الرد يُحفظ بدقة لعرضه بدل «غير مدعوم» العامة.
+     */
+    private fun probeAllPids(t: ElmTransport) {
+        val vals = ExtraData.values.toMutableMap()
+        val resp = mutableSetOf<String>()
+        val reasons = mutableMapOf<String, String>()
+        for (def in ExtraPids.all) {
+            if (!running) return
+            val raw = runCatching { t.send(def.code, 260) }.getOrNull().orEmpty()
+            val bytes = parsePidLines(raw, def.code).firstOrNull()
+            val v = bytes?.let { runCatching { def.decode(it) }.getOrNull() }
+            if (v != null) { vals[def.code] = v; resp.add(def.code) }
+            else reasons[def.code] = when {
+                raw.contains("NO DATA", true) -> "NO_DATA"
+                raw.contains("UNABLE", true) -> "UNABLE"
+                raw.contains("ERROR", true) || raw.contains("STOPPED", true) -> "ERROR"
+                raw.isBlank() -> "NO_RESPONSE"
+                else -> "NO_VALID_REPLY"
+            }
+        }
+        ExtraData.values = vals; ExtraData.responded = resp
+        ExtraData.reasons = reasons; ExtraData.probed = true
+    }
+
+    /** فك كل سطور الرد (ECU لكل سطر مع ATH1) وإرجاع بايتات كل رد صالح. */
+    private fun parsePidLines(raw: String, pid: String): List<List<Int>> {
+        if (raw.contains("NO DATA", true) && !raw.contains("41", true)) return emptyList()
         val marker = "41" + pid.removePrefix("01")
-        val idx = hex.indexOf(marker)
-        if (idx < 0) return null
-        return hex.substring(idx + marker.length).chunked(2)
-            .mapNotNull { if (it.length == 2) it.toIntOrNull(16) else null }
+        val out = mutableListOf<List<Int>>()
+        for (line in raw.lines()) {
+            val hex = line.uppercase().replace(Regex("[^0-9A-F]"), "")
+            val idx = hex.indexOf(marker)
+            if (idx < 0) continue
+            val bytes = hex.substring(idx + marker.length).chunked(2)
+                .mapNotNull { if (it.length == 2) it.toIntOrNull(16) else null }
+            if (bytes.isNotEmpty()) out.add(bytes)
+        }
+        return out
+    }
+
+    private fun readPidRawAll(t: ElmTransport, pid: String, timeoutMs: Long = 2500): List<List<Int>> {
+        val raw = runCatching { t.send(pid, timeoutMs) }.getOrNull() ?: return emptyList()
+        if (raw.contains("UNABLE", true) || raw.contains("ERROR", true)) return emptyList()
+        return parsePidLines(raw, pid)
     }
 
     /**
@@ -259,37 +895,36 @@ object ObdHub {
      * إن لم ترد العربية ببيانات معقولة نعرض «غير مدعوم» ولا نخترع رقمًا.
      */
     private fun readToyotaAtf(t: ElmTransport) {
+        // محاولات تويوتا المعروفة: 21D9 و2182 على رؤوس الجير/المحرك 7E1/7E0/7E2
+        val attempts = listOf(
+            "7E1" to "21D9", "7E0" to "21D9", "7E2" to "21D9",
+            "7E1" to "2182", "7E0" to "2182"
+        )
         try {
-            t.send("ATSH7E1"); Thread.sleep(80)
-            val raw = t.send("21D9")
-            ExtraData.atfRaw = raw.replace(Regex("\\s+"), " ").take(80)
-            val hex = raw.uppercase().replace(Regex("[^0-9A-F]"), "")
-            val idx = hex.indexOf("61D9")
-            if (idx >= 0) {
-                val bytes = hex.substring(idx + 4).chunked(2)
+            for ((header, cmd) in attempts) {
+                t.send("ATSH$header", 800); Thread.sleep(60)
+                val raw = t.send(cmd, 900)
+                ExtraData.atfRaw = "$header $cmd: " + raw.replace(Regex("\\s+"), " ").take(60)
+                val hex = raw.uppercase().replace(Regex("[^0-9A-F]"), "")
+                val marker = "61" + cmd.substring(2)
+                val idx = hex.indexOf(marker)
+                if (idx < 0) continue
+                val bytes = hex.substring(idx + marker.length).chunked(2)
                     .mapNotNull { if (it.length == 2) it.toIntOrNull(16) else null }
-                // صيغة شائعة في مصادر تويوتا: أول بايت ناقص 40
                 val est = bytes.firstOrNull()?.minus(40)?.toDouble()
-                ExtraData.atfTempC = if (est != null && est in -20.0..160.0) est else null
-            } else {
-                ExtraData.atfTempC = null
+                if (est != null && est in -20.0..160.0) { ExtraData.atfTempC = est; return }
             }
+            ExtraData.atfTempC = null
         } finally {
-            runCatching { t.send("ATSH7DF") }
+            runCatching { t.send("ATSH7DF", 800) }
             Thread.sleep(60)
         }
     }
 
-    private fun <T> readPid(t: ElmTransport, pid: String, decode: (List<Int>) -> T): T? {
-        val raw = runCatching { t.send(pid) }.getOrNull() ?: return null
-        if (raw.contains("NO DATA", true) || raw.contains("ERROR", true) || raw.contains("UNABLE", true)) return null
-        val hex = raw.uppercase().replace(Regex("[^0-9A-F]"), "")
-        val marker = "41" + pid.removePrefix("01")
-        val idx = hex.indexOf(marker)
-        if (idx < 0) return null
-        val bytes = hex.substring(idx + marker.length).chunked(2)
-            .mapNotNull { if (it.length == 2) it.toIntOrNull(16) else null }
-        if (bytes.isEmpty()) return null
+    private fun <T> readPid(t: ElmTransport, pid: String, timeoutMs: Long = 2500, decode: (List<Int>) -> T): T? {
+        val raw = runCatching { t.send(pid, timeoutMs) }.getOrNull() ?: return null
+        if (raw.contains("UNABLE", true) || raw.contains("ERROR", true)) return null
+        val bytes = parsePidLines(raw, pid).firstOrNull() ?: return null
         return runCatching { decode(bytes) }.getOrNull()
     }
 
@@ -299,7 +934,15 @@ object ObdHub {
         val hex = raw.uppercase().replace(Regex("[^0-9A-F]"), "")
         val idx = hex.indexOf("43")
         if (idx < 0) return emptyList()
-        val payload = hex.substring(idx + 2)
+        var payload = hex.substring(idx + 2)
+        // بروتوكول CAN (ISO 15765): بعد 43 يأتي بايت عدد الأكواد ثم الأكواد.
+        // إن طابق العدد طول الباقي تمامًا نتخطاه، وإلا فهو أول كود (K-line).
+        if (payload.length >= 2) {
+            val count = payload.substring(0, 2).toIntOrNull(16)
+            if (count != null && count in 1..20 && payload.length - 2 == count * 4) {
+                payload = payload.substring(2)
+            }
+        }
         val out = mutableListOf<String>()
         var i = 0
         while (i + 4 <= payload.length) {

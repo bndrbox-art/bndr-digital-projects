@@ -6,40 +6,38 @@ object S {
 
     private fun t(ar: String, en: String) = if (arabic) ar else en
 
-    val appTitle get() = t("بن برادو  |  Prado 2006 GX", "Ben Prado  |  Prado 2006 GX")
-    val subtitle get() = t("٤ سلندر خليجي — فحص OBD2", "4-cylinder Gulf spec — OBD2 scanner")
+    val appTitle get() = t("برادو بن", "Prado Ben")
+    val subtitle get() = t("4 و6 سلندر — فحص OBD2", "4 & 6-cylinder — OBD2 scanner")
     val bluetooth get() = t("بلوتوث", "Bluetooth")
-    val wifi get() = t("واي فاي", "Wi-Fi")
-    val mode get() = t("الوضع", "Mode")
     val dtcs get() = t("الأعطال", "Fault codes")
     val clearDtcs get() = t("مسح الأعطال", "Clear codes")
     val disconnect get() = t("قطع الاتصال", "Disconnect")
     val language get() = if (arabic) "English" else "العربية"
     val normalMode get() = t("عادي", "Normal")
     val sportMode get() = t("رياضي", "Sport")
-    val chooseMode get() = t("وضع العرض", "Display mode")
-    val rpm get() = "RPM"
+    val options get() = t("الخيارات", "Options")
+    val throttle get() = t("دعسة البنزين %", "Throttle pedal %")
+    val rpm get() = t("دورات المحرك", "Engine RPM")
     val speed get() = t("السرعة", "Speed")
     val kmh get() = t("كم/س", "km/h")
-    val coolant get() = t("حرارة الماء", "Coolant")
-    val maf get() = "MAF g/s"
-    val stft get() = "STFT %"
-    val ltft get() = "LTFT %"
-    val battery get() = t("البطارية", "Battery")
+    val coolant get() = t("حرارة ماء المحرك", "Coolant temp")
+    val maf get() = t("حساس الهواء (MAF)", "Air sensor (MAF)")
+    val stft get() = t("تصحيح الوقود الفوري %", "Instant fuel trim %")
+    val ltft get() = t("تصحيح الوقود الطويل %", "Long-term fuel trim %")
+    val battery get() = t("جهد البطارية", "Battery voltage")
     val analysis get() = t("تحليل الأداء", "Performance analysis")
     val trimOk get() = t("خليط الوقود متوازن", "Fuel mixture balanced")
-    val trimLean get() = t("خليط فقير — افحص MAF وتسريب الهواء", "Lean mixture — check MAF / air leaks")
-    val trimRich get() = t("خليط غني — افحص حساس الهواء والبخاخات", "Rich mixture — check MAF / injectors")
+    val trimLean get() = t("خليط فقير — افحص حساس الهواء وتسريب الهواء", "Lean mixture — check air sensor / leaks")
+    val trimRich get() = t("خليط غني — افحص حساس الهواء والبخاخات", "Rich mixture — check air sensor / injectors")
     val noFaults get() = t("الأعطال: لا يوجد", "Faults: none")
     val faultsFound get() = t("الأعطال", "Faults")
     val notChecked get() = t("الأعطال: لم تُفحص بعد", "Faults: not checked yet")
-    val liveGraph get() = t("RPM مباشر", "Live RPM")
     val hotWarning get() = t("⚠ حرارة عالية! أوقف السيارة بأمان", "⚠ Overheating! Stop safely")
     val voltWarning get() = t("⚠ جهد بطارية/شحن غير طبيعي", "⚠ Abnormal battery/charging voltage")
     val connectTitle get() = t("اتصل بقطعة ELM327", "Connect to ELM327 adapter")
     val connectHint get() = t(
-        "ركّب القطعة في فيشة OBD تحت الدركسون، شغّل السويتش، ثم اختر بلوتوث أو واي فاي.",
-        "Plug the adapter into the OBD port under the steering wheel, turn ignition on, then choose Bluetooth or Wi-Fi."
+        "ركّب القطعة في فيشة OBD تحت الدركسون، شغّل السويتش، ثم اختر بلوتوث.",
+        "Plug the adapter into the OBD port under the steering wheel, turn ignition on, then choose Bluetooth."
     )
     val ok get() = t("تمام", "OK")
     val cancel get() = t("إلغاء", "Cancel")
@@ -52,11 +50,6 @@ object S {
     )
     val btOff get() = t("شغّل البلوتوث أولًا من إعدادات الجهاز", "Turn Bluetooth on first in device settings")
     val noBt get() = t("هذا الجهاز لا يدعم البلوتوث", "This device has no Bluetooth")
-    val wifiTitle get() = t("اتصال واي فاي ELM327", "ELM327 Wi-Fi connection")
-    val wifiMsg get() = t(
-        "اتصل أولًا بشبكة واي فاي القطعة (مثل WiFi_OBDII). العنوان الافتراضي لأغلب القطع:",
-        "First join the adapter's Wi-Fi network (e.g. WiFi_OBDII). Default address for most adapters:"
-    )
     val clearTitle get() = t("مسح أكواد الأعطال؟", "Clear fault codes?")
     val clearMsg get() = t(
         "سيُرسل أمر Mode 04 لمسح الأكواد وإطفاء لمبة المكينة. المسح لا يصلح العطل نفسه. متأكد؟",
@@ -68,10 +61,10 @@ object S {
     val dtcTitle get() = t("أكواد الأعطال DTC", "Fault codes (DTC)")
 
     fun statusText(st: PradoState): String = when (st.statusCode) {
-        StatusCode.DISCONNECTED -> t("غير متصل — اختر بلوتوث أو واي فاي", "Disconnected — choose Bluetooth or Wi-Fi")
-        StatusCode.CONNECTING_BT -> t("جاري الاتصال بلوتوث بـ ${st.detail} ...", "Connecting via Bluetooth to ${st.detail} ...")
-        StatusCode.CONNECTING_WIFI -> t("جاري الاتصال واي فاي ${st.detail} ...", "Connecting via Wi-Fi ${st.detail} ...")
-        StatusCode.CONNECTED -> t("متصل عبر ${st.detail} — Prado 2006 GX", "Connected via ${st.detail} — Prado 2006 GX")
+        StatusCode.DISCONNECTED -> t("غير متصل — اختر بلوتوث", "Disconnected — choose Bluetooth")
+        StatusCode.CONNECTING_BT -> t("جاري الاتصال بالبلوتوث: ${st.detail}", "Connecting Bluetooth: ${st.detail}")
+        StatusCode.CONNECTING_WIFI -> t("جاري الاتصال بـ ${st.detail} ...", "Connecting to ${st.detail} ...")
+        StatusCode.CONNECTED -> t("متصل — ${st.detail}", "Connected — ${st.detail}")
         StatusCode.RECONNECTING -> t("انقطع الاتصال — إعادة محاولة تلقائية (${st.detail})", "Connection lost — auto-reconnecting (${st.detail})")
         StatusCode.FAILED -> t("فشل الاتصال: ${st.detail}", "Connection failed: ${st.detail}")
     }
