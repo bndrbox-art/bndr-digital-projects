@@ -11,10 +11,11 @@ android {
         applicationId 'com.benprado.obd'
         minSdk 21
         targetSdk 34
-        versionCode 29
-        versionName '28.0'
+        versionCode 30
+        versionName '29.0'
     }
 
+    buildFeatures { buildConfig true }
     buildTypes {
         release {
             minifyEnabled false

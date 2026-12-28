@@ -50,6 +50,12 @@ LIBRARIES = [
 ]
 REPOS = ["https://dl.google.com/dl/android/maven2", "https://repo.maven.apache.org/maven2"]
 NS = "http://schemas.android.com/apk/res/android"
+
+# مصدر الإصدار الواحد: app/build.gradle — الـAPK وBuildConfig بيقروا منه،
+# فما في رقم إصدار مكتوب يدويًا في أي مكان تاني.
+_gradle = open(os.path.join(ROOT, "app/build.gradle")).read()
+VERSION_CODE = re.search(r"versionCode\s+(\d+)", _gradle).group(1)
+VERSION_NAME = re.search(r"versionName\s+'([^']+)'", _gradle).group(1)
 ET.register_namespace("android", NS)
 
 def run(cmd, **kw):
@@ -139,7 +145,7 @@ def main():
          "-A", os.path.join(ROOT, "app/src/main/assets"),
          "--java", gen_dir, "--no-static-lib-packages",
          "--min-sdk-version", "21", "--target-sdk-version", "34",
-         "--version-code", "29", "--version-name", "28.0"] + res_zips)
+         "--version-code", VERSION_CODE, "--version-name", VERSION_NAME] + res_zips)
 
     # ---- توليد R للمكتبات من R.txt وربطها بمعرّفات التطبيق ----
     r_java = None
@@ -188,6 +194,18 @@ def main():
     # ---- ترجمة Kotlin ----
     src_dir = os.path.join(ROOT, "app/src/main/java/com/benprado/obd")
     kt_files = [os.path.join(src_dir, f) for f in os.listdir(src_dir) if f.endswith(".kt")]
+    # BuildConfig مولّد من نفس مصدر الإصدار (زي ما Gradle بيعمل)
+    build_config = os.path.join(OUT, "BuildConfig.kt")
+    open(build_config, "w").write(
+        "package com.benprado.obd\n\n"
+        "object BuildConfig {\n"
+        "    const val DEBUG = false\n"
+        "    const val APPLICATION_ID = \"com.benprado.obd\"\n"
+        "    const val BUILD_TYPE = \"release\"\n"
+        f"    const val VERSION_CODE = {VERSION_CODE}\n"
+        f"    const val VERSION_NAME = \"{VERSION_NAME}\"\n"
+        "}\n")
+    kt_files.append(build_config)
     classes_jar = os.path.join(OUT, "classes.jar")
     run([KOTLINC, "-cp", ANDROID_JAR + ":" + ":".join(jars), "-jvm-target", "1.8",
          "-include-runtime", "-d", classes_jar] + kt_files)

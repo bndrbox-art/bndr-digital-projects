@@ -13,13 +13,16 @@ KOTLINC="${KOTLINC:-$TOOLS/kotlinc/bin/kotlinc}"
 BT="$ANDROID_HOME/build-tools/34.0.0"
 ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
 OUT="app/build/manual"
+# الإصدار من مصدره الواحد app/build.gradle (البناء الرسمي: build-apk.py)
+VERSION_CODE=$(grep -oE "versionCode [0-9]+" app/build.gradle | grep -oE "[0-9]+")
+VERSION_NAME=$(grep -oE "versionName '[^']+'" app/build.gradle | cut -d\' -f2)
 mkdir -p "$OUT"
 
 echo "== aapt2: الموارد والمانيفست =="
 "$BT/aapt2" compile --dir app/src/main/res -o "$OUT/res.zip"
 "$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$ANDROID_JAR" \
   --manifest app/src/main/AndroidManifest.xml --rename-manifest-package com.benprado.obd "$OUT/res.zip" \
-  --min-sdk-version 24 --target-sdk-version 34 --version-code 2 --version-name 1.1
+  --min-sdk-version 21 --target-sdk-version 34 --version-code "$VERSION_CODE" --version-name "$VERSION_NAME"
 
 echo "== kotlinc: ترجمة Kotlin =="
 "$KOTLINC" -cp "$ANDROID_JAR" -jvm-target 1.8 -include-runtime \

@@ -109,6 +109,8 @@ class MainActivity : Activity() {
             FuelCalc.tempFahrenheit = prefs.getBoolean("unit_f", false)
             TripRecorder.init(this)
             ConnDiag.init(this)
+            // v29: خدمة أمامية خفيفة (تسجيل GPS/إبقاء العملية) لو التشغيل التلقائي مفعّل
+            AutoLaunch.onAppOpened(this)
             prefs.edit().putInt("stat_opens", prefs.getInt("stat_opens", 0) + 1).apply()
             buildUi()
             dashboard.mode = if (prefs.getBoolean("sport", false)) DriveMode.SPORT else DriveMode.NORMAL
@@ -319,7 +321,8 @@ class MainActivity : Activity() {
             (if (ar) "الإعدادات" else "Settings") to listOf(
                 Row("⛽", if (ar) "الوقود" else "Fuel") { showFuelMenu() },
                 Row("🎛", if (ar) "تخصيص الشاشة الرئيسية" else "Customize home screen") { showCustomizeMenu() },
-                Row("👤", if (ar) "ملفي الشخصي" else "My profile") { showPhoneSetting() }
+                Row("👤", if (ar) "ملفي الشخصي" else "My profile") { showPhoneSetting() },
+                Row("🚀", if (ar) "التشغيل التلقائي" else "Auto launch") { showAutoLaunchSettings() }
             ),
             (if (ar) "عن التطبيق" else "About") to listOf(
                 Row("ℹ", if (ar) "عن التطبيق" else "About") { showAbout() },
@@ -613,7 +616,22 @@ class MainActivity : Activity() {
     private var pendingSurvey = false
     override fun onResume() {
         super.onResume()
+        AutoLaunch.activityVisible = true
+        AutoLaunch.cancelFullScreenNotification(this)
         if (pendingSurvey) { pendingSurvey = false; showSurvey() }
+    }
+
+    override fun onPause() {
+        AutoLaunch.activityVisible = false
+        super.onPause()
+    }
+
+    /** إعادة فتح من التشغيل التلقائي والواجهة موجودة أصلًا في الخلفية. */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        runCatching { startGps() }
+        runCatching { autoStartBluetooth() }
     }
 
     private fun prefs() = getSharedPreferences("benprado", MODE_PRIVATE)
@@ -862,12 +880,82 @@ class MainActivity : Activity() {
         syncSheet(manual = false)
     }
 
+
+    /** إعداد التشغيل التلقائي (v29): مفعّل افتراضيًا + شرح صلاحية autostart. */
+    private fun showAutoLaunchSettings() {
+        val ar = S.arabic
+        val on = AutoLaunch.enabled(this)
+        val msg = if (ar) """
+الحالة: ${if (on) "مفعّل ✓" else "موقوف"}
+
+مفعّل يعني: التطبيق بيفتح براه أول ما الشاشة تشتغل/العربية تدور (إقلاع، طاقة، بلوتوث، اتصال قطعة OBDII)، وخدمة خفيفة بتسجل رحلة GPS حتى لو الواجهة ما فتحت، عشان ما تنسى والرحلات تتسجل.
+
+لو الشاشة الصينية منعت الفتح التلقائي، لازم تسمح يدويًا مرة واحدة:
+إعدادات الشاشة ← التطبيقات ← برادو بن ← التشغيل التلقائي (Autostart) فعّله، والبطارية خليها «بدون قيود»، واسمح بالإشعارات. بعض الشاشات عندها نفس الخيار باسم «بدء تلقائي» أو في «إدارة التطبيقات».
+
+ملاحظة صريحة: قرايات كمبيوتر العربية ECU بتبدأ لما الواجهة تفتح وتربط BLE كالمعتاد؛ قبلها التسجيل GPS وزمن بس.
+""".trimIndent() else """
+Status: ${if (on) "On ✓" else "Off"}
+
+When on, the app opens by itself as soon as the head unit powers up / the car starts (boot, power, Bluetooth, OBDII adapter connect), and a light service records a GPS trip even if the screen never opens, so trips are not missed.
+
+If the Chinese head unit blocks auto-start, allow it once manually:
+Head-unit Settings → Apps → Ben Prado → Autostart: enable it, set Battery to "Unrestricted", and allow notifications.
+
+Honest note: ECU readings start when the UI opens and connects over BLE as usual; before that, recording is GPS + time only.
+""".trimIndent()
+        lateinit var dlg: AlertDialog
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(8))
+        }
+        col.addView(TextView(this).apply {
+            text = msg; textSize = 15f; setTextColor(0xFFF4F1EA.toInt())
+            setPadding(0, 0, 0, dp(12))
+        })
+        fun btn(label: String, action: () -> Unit) {
+            col.addView(Button(this).apply {
+                text = label; textSize = 17f; isAllCaps = false
+                layoutParams = LinearLayout.LayoutParams(-1, dp(56)).apply { bottomMargin = dp(10) }
+                setOnClickListener { action() }
+            })
+        }
+        btn(if (on) (if (ar) "إيقاف التشغيل التلقائي" else "Turn auto launch off")
+            else (if (ar) "تفعيل التشغيل التلقائي" else "Turn auto launch on")) {
+            AutoLaunch.setEnabled(this, !on)
+            dlg.dismiss()
+            toast(if (!on) (if (ar) "التشغيل التلقائي مفعّل ✓" else "Auto launch on ✓")
+                  else (if (ar) "التشغيل التلقائي موقوف" else "Auto launch off"))
+        }
+        btn(if (ar) "إعدادات التطبيق في الشاشة (Autostart)" else "App settings (Autostart)") {
+            runCatching {
+                startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(Uri.parse("package:$packageName")))
+            }.onFailure { toast(if (ar) "ما قدرت أفتح الإعدادات" else "Could not open settings") }
+        }
+        btn(if (ar) "استثناء من قيود البطارية" else "Battery unrestricted") {
+            val req = Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                .setData(Uri.parse("package:$packageName"))
+            runCatching { startActivity(req) }.onFailure {
+                runCatching {
+                    startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                }
+            }
+        }
+        val scroll = ScrollView(this).apply { addView(col) }
+        dlg = AlertDialog.Builder(this)
+            .setTitle(if (ar) "🚀 التشغيل التلقائي" else "🚀 Auto launch")
+            .setView(scroll)
+            .setNegativeButton(S.cancel, null).create()
+        dlg.showRtl()
+    }
+
     private fun showAbout() {
         val ar = S.arabic
         val msg = if (ar)
-            "برادو — قارئ OBD2 لبرادو 4 و6 سلندر عبر ELM327 بلوتوث.\n\nالمطور: بندر\nالإصدار: 26.0\n\nجميع الحقوق محفوظة © بندر"
+            "برادو — قارئ OBD2 لبرادو 4 و6 سلندر عبر ELM327 بلوتوث.\n\nالمطور: بندر\nالإصدار: ${BuildConfig.VERSION_NAME}\n\nجميع الحقوق محفوظة © بندر"
         else
-            "Ben Prado — OBD2 reader for Prado 2006 GX via ELM327 Bluetooth.\n\nDeveloper: Bndr\nVersion: 26.0\n\nAll rights reserved © Bndr"
+            "Ben Prado — OBD2 reader for Prado 2006 GX via ELM327 Bluetooth.\n\nDeveloper: Bndr\nVersion: ${BuildConfig.VERSION_NAME}\n\nAll rights reserved © Bndr"
         AlertDialog.Builder(this)
             .setTitle(if (ar) "عن التطبيق" else "About")
             .setMessage(msg)
@@ -944,9 +1032,9 @@ Note: these are your device's statistics only. Statistics across all users requi
         AlertDialog.Builder(this)
             .setTitle(if (ar) "الإدارة" else "Admin")
             .setMessage(msg + "\n\n" + (if (ar)
-                "الإصدار: 26.0\nبروتوكول الاتصال: ${ExtraData.protocol.ifBlank { "—" }}\nالمحرك: ${detectedCylinders().ifBlank { "غير معروف بعد" }} سلندر\nآخر مزامنة: ${if (p.getLong("sheet_last_sync", 0L) > 0) SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(p.getLong("sheet_last_sync", 0L))) else "لا"}"
+                "الإصدار: ${BuildConfig.VERSION_NAME}\nبروتوكول الاتصال: ${ExtraData.protocol.ifBlank { "—" }}\nالمحرك: ${detectedCylinders().ifBlank { "غير معروف بعد" }} سلندر\nآخر مزامنة: ${if (p.getLong("sheet_last_sync", 0L) > 0) SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(p.getLong("sheet_last_sync", 0L))) else "لا"}"
                 else
-                "Version: 26.0\nProtocol: ${ExtraData.protocol.ifBlank { "—" }}\nEngine: ${detectedCylinders().ifBlank { "unknown yet" }}-cylinder"))
+                "Version: ${BuildConfig.VERSION_NAME}\nProtocol: ${ExtraData.protocol.ifBlank { "—" }}\nEngine: ${detectedCylinders().ifBlank { "unknown yet" }}-cylinder"))
             .setNeutralButton(if (ar) "رابط مزامنة Google Sheet" else "Google Sheet sync URL") { _, _ -> showSheetSync() }
             .setPositiveButton(S.ok, null).showRtl()
     }
