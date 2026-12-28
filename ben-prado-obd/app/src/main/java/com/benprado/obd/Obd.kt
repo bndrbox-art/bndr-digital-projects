@@ -641,9 +641,20 @@ object ObdHub {
             publishConn(ConnPhase.ECU_CONNECTED, "متصل بكمبيوتر السيارة — ${ExtraData.protocol}")
             // v23: لا اكتشاف/فحص شامل قبل العدادات (كان يحجب البداية ثواني).
             // الحساسات الإضافية تُكتشف تدريجيًا من الجدولة النادرة أثناء المشي.
-            // ===== حلقة لحظية: العدادات أولًا وتُنشر فور وصولها =====
-            // كل دورة = طلب واحد مجمّع RPM+سرعة (إن دعمه ECU) ثم قيمة ثانوية واحدة
-            // دوّارة. لا نوم بين الدورات، ولا انتظار بقية القيم قبل الرسم.
+            // ===== حلقة لحظية v31: قراية مفردة مثبتة فقط، بدون أي طلب مجمّع =====
+            // تشخيص v30 على شاشة بندر (بلوتوث رابط، جهد 13.9 بس، والباقي صفر):
+            // 1) الطلب المجمّع بخمسة PIDs: رد CAN المجمّع بيجي بصيغة
+            //    41 0C .. 0D .. 05 .. 10 .. 11 .. بدون تكرار 41 قبل كل PID،
+            //    ففكّاك parsePidLines البيدوّر على 410D/4105/4110/4111 ما بيلقى
+            //    غير 410C، وكتير من الكلونات أصلا بترد NO DATA على خمسة PIDs.
+            // 2) والأقتل: مهلات v30 (مجمّع 220ms، مفرد 180ms، ثانوي 150ms)
+            //    أقصر من انتظار القطعة نفسه ATST32=200ms. التطبيق بيستسلم قبل
+            //    علامة الجاهزية، والرد المتأخر بيتصرف/يتمسح في الطلب البعده،
+            //    فكل رد بيضيع في دورة التصريف البعدها: انحراف دائم. ATRV محلي
+            //    فوري من القطعة نفسها فهو الوحيد الاشتغل (13.9V في الصورة).
+            // العلاج: PID واحد في كل طلب (المسار المثبت قبل v30)، ومهلة سقف
+            // أرحم بكتير من ATST. المهلة ما بتأخر القراية الناجحة لأن send
+            // بيرجع أول ما توصل علامة الجاهزية، هي بس بتمنع الاستسلام المبكر.
             var cycle = 0
             var extraIdx = 0
             var secondaryIdx = 0
@@ -653,71 +664,57 @@ object ObdHub {
             var odoIdx = 0
             val odoCodes = listOf("01A6", "0131", "0121")
             var deadCycles = 0
-            var batchOk: Boolean? = null   // null=لم يُختبر بعد
+            var firstReadLogged = false
+            var failStreak = 0
             val sup0 = ExtraData.supported
             val pool = ExtraPids.all.filter {
                 it.code in ExtraData.responded || sup0 == null || sup0.contains(it.pidByte)
             }
-            val secondary = listOf("0110", "0106", "0105", "0107", "0111", "012F", "ATRV")
-            var altSpeed = false
+            // MAF أولا (الاستهلاك)، ثم حرارة/دعسة/بنزين/تصحيح/جهد بالتناوب
+            val secondary = listOf("0110", "0105", "0111", "012F", "0106", "0107", "ATRV")
+            var altRpm = false
+            ConnDiag.event("polling_mode",
+                "v31 single-PID only, no grouped request; primary timeout 600ms, secondary 500ms (ceilings, prompt returns early)")
             while (running && gen == generation && transport === t) {
                 if (t.dead) throw java.io.IOException("BLE disconnected")
                 val cycleStartAt = System.currentTimeMillis()
-                // --- أولوية قصوى: دورات + سرعة، طلب واحد فقط في الدورة ---
+                // --- أولوية قصوى: طلب مفرد واحد متناوب سرعة/دورات، نشر فوري ---
                 var rpmRaw: Int? = null
                 var speedRaw: Int? = null
-                var mafRaw: Double? = null
-                var coolantRaw: Int? = null
-                var throttleRaw: Double? = null
-                if (batchOk != false) {
-                    // طلب CAN مجمّع واحد 010C0D — مهلة أرحم 300ms مع الكلون
-                    val raw = runCatching { t.send("010C0D051011", 220) }.getOrNull().orEmpty()
-                    if (!raw.contains("ERROR", true) && !raw.contains("UNABLE", true)) {
-                        rpmRaw = parsePidLines(raw, "010C").firstOrNull()
-                            ?.takeIf { it.size >= 2 }?.let { (it[0] * 256 + it[1]) / 4 }
-                        speedRaw = parsePidLines(raw, "010D").firstOrNull()?.firstOrNull()
-                        coolantRaw = parsePidLines(raw, "0105").firstOrNull()?.firstOrNull()?.minus(40)
-                        mafRaw = parsePidLines(raw, "0110").firstOrNull()?.takeIf { it.size >= 2 }?.let { (it[0] * 256.0 + it[1]) / 100.0 }
-                        throttleRaw = parsePidLines(raw, "0111").firstOrNull()?.firstOrNull()?.let { it * 100.0 / 255.0 }
-                    }
-                    if (rpmRaw != null && speedRaw != null) batchOk = true
-                    else if (batchOk == null) {
-                        val raw2 = runCatching { t.send("010C0D", 220) }.getOrNull().orEmpty()
-                        rpmRaw = parsePidLines(raw2, "010C").firstOrNull()?.takeIf { it.size >= 2 }?.let { (it[0] * 256 + it[1]) / 4 }
-                        speedRaw = parsePidLines(raw2, "010D").firstOrNull()?.firstOrNull()
-                        batchOk = rpmRaw != null && speedRaw != null
-                        if (!batchOk) batchOk = false
-                    }
+                if (altRpm) {
+                    rpmRaw = readPid(t, "010C", 600) { b -> (b[0] * 256 + b[1]) / 4 }
+                } else {
+                    speedRaw = readPid(t, "010D", 600) { b -> b[0] }
                 }
-                if (batchOk == false) {
-                    // بديل: طلب واحد متناوب فقط (سرعة، دورات، سرعة...) ونشر فوري،
-                    // بدل طلبين متسلسلين يحجبان بعضهما. السرعة أولًا.
-                    if (altSpeed) {
-                        rpmRaw = readPid(t, "010C", 180) { b -> (b[0] * 256 + b[1]) / 4 }
-                    } else {
-                        speedRaw = readPid(t, "010D", 180) { b -> b[0] }
+                altRpm = !altRpm
+                if (rpmRaw != null || speedRaw != null) {
+                    failStreak = 0
+                    if (!firstReadLogged) {
+                        firstReadLogged = true
+                        ConnDiag.event("first_single_read_ok",
+                            "rpm=$rpmRaw speed=$speedRaw after ${System.currentTimeMillis() - cycleStartAt}ms")
                     }
-                    altSpeed = !altSpeed
+                } else if (++failStreak == 10 || failStreak == 50) {
+                    ConnDiag.event("single_read_fail_streak",
+                        "streak=$failStreak (ECU silent or adapter busy; BLE kept open)")
                 }
                 if (rpmRaw == null && speedRaw == null) {
                     // محرك طفي/سويتش بس: ECU ساكت ما يعني فصل BLE.
                     // ننتظر بهدوء ونكمل أول ما يرد، بدون حلقة فصل/إعادة ربط.
-                    if (++deadCycles >= 25) {
+                    if (++deadCycles >= 8) {
                         publishConn(ConnPhase.WAITING_IGNITION,
                             if (S.arabic) "منتظر تدوير المحرك…" else "Waiting for engine start…")
                         ConnDiag.attemptStage("WAITING_IGNITION", "readings silent, BLE kept open")
                         Thread.sleep(1000)
                     }
                 } else {
-                    if (deadCycles >= 25) publishConn(ConnPhase.ECU_CONNECTED,
+                    if (deadCycles >= 8) publishConn(ConnPhase.ECU_CONNECTED,
                         if (S.arabic) "متصل بكمبيوتر السيارة" else "ECU connected")
                     deadCycles = 0
                 }
                 var next = state.copy(
                     statusCode = StatusCode.CONNECTED, detail = t.name, connected = true,
-                    rpm = rpmRaw ?: state.rpm, speed = speedRaw ?: state.speed,
-                    maf = mafRaw ?: state.maf, coolant = coolantRaw ?: state.coolant,
-                    throttle = throttleRaw ?: state.throttle
+                    rpm = rpmRaw ?: state.rpm, speed = speedRaw ?: state.speed
                 )
                 publish(next)                 // رسم فوري بأحدث قيمة، بدون تكديس
                 TripRecorder.onSample(next)
@@ -726,14 +723,14 @@ object ObdHub {
                 if (System.currentTimeMillis() - lastSecondaryAt >= 700) {
                     lastSecondaryAt = System.currentTimeMillis()
                     when (val code = secondary[secondaryIdx++ % secondary.size]) {
-                    "0105" -> readPid(t, code, 150) { b -> b[0] - 40 }?.let { next = next.copy(coolant = it) }
-                    "0110" -> readPid(t, code, 150) { b -> (b[0] * 256.0 + b[1]) / 100.0 }?.let { next = next.copy(maf = it) }
-                    "0106" -> readPid(t, code, 150) { b -> (b[0] - 128) * 100.0 / 128.0 }?.let { next = next.copy(stft = it) }
-                    "0107" -> readPid(t, code, 150) { b -> (b[0] - 128) * 100.0 / 128.0 }?.let { next = next.copy(ltft = it) }
-                    "0111" -> readPid(t, code, 150) { b -> b[0] * 100.0 / 255.0 }?.let { next = next.copy(throttle = it) }
-                    "012F" -> readPid(t, code, 150) { b -> b[0] * 100.0 / 255.0 }?.let { v -> ExtraData.values = ExtraData.values + ("012F" to v); if ("012F" !in ExtraData.responded) ExtraData.responded = ExtraData.responded + "012F" }
+                    "0105" -> readPid(t, code, 500) { b -> b[0] - 40 }?.let { next = next.copy(coolant = it) }
+                    "0110" -> readPid(t, code, 500) { b -> (b[0] * 256.0 + b[1]) / 100.0 }?.let { next = next.copy(maf = it) }
+                    "0106" -> readPid(t, code, 500) { b -> (b[0] - 128) * 100.0 / 128.0 }?.let { next = next.copy(stft = it) }
+                    "0107" -> readPid(t, code, 500) { b -> (b[0] - 128) * 100.0 / 128.0 }?.let { next = next.copy(ltft = it) }
+                    "0111" -> readPid(t, code, 500) { b -> b[0] * 100.0 / 255.0 }?.let { next = next.copy(throttle = it) }
+                    "012F" -> readPid(t, code, 500) { b -> b[0] * 100.0 / 255.0 }?.let { v -> ExtraData.values = ExtraData.values + ("012F" to v); if ("012F" !in ExtraData.responded) ExtraData.responded = ExtraData.responded + "012F" }
                     "ATRV" -> runCatching {
-                        t.send("ATRV", 200).replace(Regex("[^0-9.]"), "").takeIf { it.isNotEmpty() }?.plus("V")
+                        t.send("ATRV", 400).replace(Regex("[^0-9.]"), "").takeIf { it.isNotEmpty() }?.plus("V")
                     }.getOrNull()?.let { next = next.copy(voltage = it) }
                     }
                     if (next != state) publish(next)
@@ -743,7 +740,7 @@ object ObdHub {
                 if (pool.isNotEmpty() && System.currentTimeMillis() - lastExtraAt >= 6000) {
                     lastExtraAt = System.currentTimeMillis()
                     val def = pool[extraIdx % pool.size]; extraIdx++
-                    val v = readPid(t, def.code, 250) { b -> def.decode(b) }
+                    val v = readPid(t, def.code, 500) { b -> def.decode(b) }
                     if (v != null && v.isFinite()) {
                         ExtraData.values = ExtraData.values + (def.code to v)
                         if (def.code !in ExtraData.responded) ExtraData.responded = ExtraData.responded + def.code
@@ -757,7 +754,7 @@ object ObdHub {
                     lastOdoAt = System.currentTimeMillis()
                     val code = odoCodes[odoIdx++ % odoCodes.size]
                     ExtraData.odoProbed = true
-                    val v = readPid(t, code, 400) { b ->
+                    val v = readPid(t, code, 700) { b ->
                         when (code) {
                             "01A6" -> if (b.size >= 4)
                                 (b[0] * 16777216.0 + b[1] * 65536.0 + b[2] * 256.0 + b[3]) / 10.0
