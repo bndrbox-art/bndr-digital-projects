@@ -79,6 +79,8 @@ class MainActivity : Activity() {
     private var lastSlowUiAt = 0L
     private var lastSummaryAt = 0L
     private var lastCumKm = -1.0
+    private var lastKml: Double? = null
+    private var musicAutoStarted = false
     private val ackedWarnings = mutableSetOf<String>()
     // مشغل الموسيقى المحلي
     private data class Track(val uri: Uri, val title: String, val artist: String)
@@ -115,7 +117,7 @@ class MainActivity : Activity() {
             buildUi()
             dashboard.mode = if (prefs.getBoolean("sport", false)) DriveMode.SPORT else DriveMode.NORMAL
             dashboard.dayMode = prefs.getBoolean("day_mode", false)
-            updateSportBtn(); refreshSummary()
+            updateSportBtn(); refreshSummary(); autoPlayMusic()
             // تحديث سعر 91 رسميًا عند وجود نت (صامت، لا يعطّل ولا يغيّر اليدوي)
             FuelPriceUpdater.maybeUpdate(this) { price ->
                 runOnUiThread {
@@ -475,9 +477,11 @@ class MainActivity : Activity() {
             }
             if (km.isFinite() && km > 1 && b.liters.isFinite() && b.liters > 0) km / b.liters else null
         }.filterNotNull().filter { it.isFinite() && it > 0 }
-        val avgKml = if (kmls.isNotEmpty()) kmls.average() else null
+        val tripKml = TripRecorder.current?.takeIf { it.fuelLiters > 0.05 && it.mergedDistanceKm > 0.5 }
+            ?.let { it.mergedDistanceKm / it.fuelLiters }?.takeIf { it in 2.0..20.0 }
+        val avgKml = if (kmls.isNotEmpty()) kmls.average() else tripKml ?: lastKml ?: 7.0
         val lastFill = entries.lastOrNull()
-        val rangeKm = if (lastFill != null && avgKml != null &&
+        val rangeKm = if (lastFill != null &&
             lastFill.liters.isFinite() && lastFill.liters > 0 && avgKml.isFinite() && avgKml > 0) {
             // كيلومترات منذ التفويلة: أكبر قراية موثوقة متاحة عشان ما يقل الخصم.
             // Trip A يتصفر عند التفويلة ويزيد مع المشي، وفرق العداد التراكمي
@@ -493,25 +497,29 @@ class MainActivity : Activity() {
             val kmSinceFill = maxOf(tripAKm, cumDeltaKm, tripsKm)
             (lastFill.liters * avgKml - kmSinceFill).coerceAtLeast(0.0)
         } else null
-        dashboard.rangeLine = rangeKm?.takeIf { it.isFinite() }
+        val levelRange = ExtraData.values["012F"]?.takeIf { it in 0.0..100.0 }
+            ?.let { it / 100.0 * 87.0 * avgKml }
+        val shownRange = rangeKm?.takeIf { it.isFinite() && it > 0 } ?: levelRange
+        dashboard.rangeLine = shownRange?.takeIf { it.isFinite() }
             ?.let { "~${"%.0f".format(it)} ${if (ar) "كم" else "km"}" } ?: "--"
         dashboard.fillLine = if (kmls.isNotEmpty())
             "${"%.1f".format(kmls.last())} ${if (ar) "كم/لتر" else "km/L"}" else "--"
         // شريط تحت حسب اختيار بندر، والاستهلاك ملون حسب الصرفية
         val st = ObdHub.state
-        val kmlNow = FuelCalc.kmPerLiter(st.maf, st.speed)
+        val kmlRaw = FuelCalc.kmPerLiter(st.maf, st.speed)?.takeIf { it in 1.0..30.0 }
+        if (kmlRaw != null) lastKml = if (lastKml == null) kmlRaw else lastKml!! * 0.7 + kmlRaw * 0.3
+        val kmlNow = kmlRaw ?: lastKml ?: avgKml
         val kmlColor = when {
-            !st.connected || kmlNow == null -> 0xFFD8B36A.toInt()
-            kmlNow >= 8.5 -> 0xFF00E676.toInt()
-            kmlNow >= 6.5 -> 0xFFFF9800.toInt()
-            else -> 0xFFFF5252.toInt()
+            kmlNow >= 8.0 -> 0xFF00E676.toInt()
+            kmlNow >= 6.0 -> 0xFFFFD600.toInt()
+            else -> 0xFFFF9800.toInt()
         }
         dashboard.summaryData = homeSummary().map { key ->
             when (key) {
                 "range" -> Triple(summaryLabel(key), dashboard.rangeLine, 0)
                 "lastFill" -> Triple(summaryLabel(key),
                     entries.lastOrNull()?.let { "%.0f ".format(it.amount) + if (ar) "ريال • %.0f لتر".format(it.liters) else "QAR • %.0f L".format(it.liters) } ?: "--", 0)
-                "kml" -> Triple(summaryLabel(key), kmlNow?.let { "%.1f".format(it) } ?: "--", kmlColor)
+                "kml" -> Triple(summaryLabel(key), "%.1f".format(kmlNow), kmlColor)
                 "tripA" -> Triple("Trip A", "%.0f ".format(prefs().getFloat("trip_a_km", 0f)) + if (ar) "كم" else "km", 0)
                 "tripB" -> Triple("Trip B", "%.0f ".format(prefs().getFloat("trip_b_km", 0f)) + if (ar) "كم" else "km", 0)
                 "odometer" -> Triple(summaryLabel(key),
@@ -638,7 +646,7 @@ class MainActivity : Activity() {
 
     // ---------- الشاشة الرئيسية القابلة للتخصيص + المشغل ----------
     private fun tileOptions(): List<String> =
-        listOf("coolant", "maf", "stft", "ltft", "throttle", "battery", "kml", "range", "tripA", "tripB", "odometer") +
+        listOf("coolant", "maf", "stft", "ltft", "throttle", "battery", "kml", "fuelLevel", "range", "tripA", "tripB", "odometer") +
             ExtraPids.all.map { it.code }
     private fun tileLabel(key: String): String {
         val ar = S.arabic
@@ -647,38 +655,46 @@ class MainActivity : Activity() {
             "throttle" -> S.throttle; "battery" -> S.battery
             "kml" -> if (ar) "الاستهلاك كم/لتر" else "Consumption km/L"
             "range" -> if (ar) "مدى الوقود" else "Fuel range"
+            "fuelLevel" -> if (ar) "البنزين" else "Fuel"
             "tripA" -> "Trip A"
             "tripB" -> "Trip B"
             "odometer" -> if (ar) "عداد المسافة الداخلي" else "Internal odometer"
             else -> ExtraPids.byCode(key)?.label ?: key
         }
     }
-    private fun tileValue(key: String, st: PradoState): Triple<String, String, Boolean> {
+    private fun tileValue(key: String, st: PradoState): Triple<String, String, Int> {
         val ar = S.arabic
         return when (key) {
-            "coolant" -> Triple(tileLabel(key), FuelCalc.tempDisplay(st.coolant), st.coolant >= 98)
-            "maf" -> Triple(tileLabel(key), "%.1f ".format(st.maf) + if (ar) "غ/ث" else "g/s", false)
-            "stft" -> Triple(tileLabel(key), "%.1f%%".format(st.stft), kotlin.math.abs(st.stft) > 10)
-            "ltft" -> Triple(tileLabel(key), "%.1f%%".format(st.ltft), kotlin.math.abs(st.ltft) > 10)
-            "throttle" -> Triple(tileLabel(key), if (st.throttle >= 0) "%.0f%%".format(st.throttle) else "--", st.throttle >= 70)
-            "battery" -> Triple(tileLabel(key), st.voltage, false)
+            "coolant" -> Triple(tileLabel(key), FuelCalc.tempDisplay(st.coolant), if (st.coolant >= 98) 0xFFFF5252.toInt() else 0)
+            "maf" -> Triple(tileLabel(key), "%.1f ".format(st.maf) + if (ar) "غ/ث" else "g/s", 0)
+            "stft" -> Triple(tileLabel(key), "%.1f%%".format(st.stft), if (kotlin.math.abs(st.stft) > 10) 0xFFFF5252.toInt() else 0)
+            "ltft" -> Triple(tileLabel(key), "%.1f%%".format(st.ltft), if (kotlin.math.abs(st.ltft) > 10) 0xFFFF5252.toInt() else 0)
+            "throttle" -> Triple(tileLabel(key), if (st.throttle >= 0) "%.0f%%".format(st.throttle) else "--", if (st.throttle >= 70) 0xFFFF5252.toInt() else 0)
+            "battery" -> Triple(tileLabel(key), st.voltage, 0)
             "kml" -> {
-                val kml = FuelCalc.kmPerLiter(st.maf, st.speed)
-                Triple(tileLabel(key), kml?.let { "%.1f".format(it) } ?: "--", kml != null && kml < 6.5)
+                val raw = FuelCalc.kmPerLiter(st.maf, st.speed)?.takeIf { it in 1.0..30.0 }
+                if (raw != null) lastKml = if (lastKml == null) raw else lastKml!! * 0.7 + raw * 0.3
+                val kml = raw ?: lastKml ?: 7.0
+                val color = when { kml >= 8.0 -> 0xFF00E676.toInt(); kml >= 6.0 -> 0xFFFFD600.toInt(); else -> 0xFFFF9800.toInt() }
+                Triple(tileLabel(key), "%.1f".format(kml), color)
             }
-            "range" -> Triple(tileLabel(key), dashboard.rangeLine.ifBlank { "--" }, false)
-            "tripA" -> Triple("Trip A", "%.0f ".format(prefs().getFloat("trip_a_km", 0f)) + if (ar) "كم" else "km", false)
-            "tripB" -> Triple("Trip B", "%.0f ".format(prefs().getFloat("trip_b_km", 0f)) + if (ar) "كم" else "km", false)
+            "fuelLevel" -> {
+                val lvl = ExtraData.values["012F"]
+                Triple(tileLabel(key), lvl?.let { "%.0f%%".format(it) } ?: dashboard.rangeLine, when { lvl == null -> 0xFFFFD600.toInt(); lvl < 15 -> 0xFFFF5252.toInt(); lvl < 30 -> 0xFFFFD600.toInt(); else -> 0xFF00E676.toInt() })
+            }
+            "range" -> Triple(tileLabel(key), dashboard.rangeLine.ifBlank { "--" }, 0xFFFFD600.toInt())
+            "tripA" -> Triple("Trip A", "%.0f ".format(prefs().getFloat("trip_a_km", 0f)) + if (ar) "كم" else "km", 0)
+            "tripB" -> Triple("Trip B", "%.0f ".format(prefs().getFloat("trip_b_km", 0f)) + if (ar) "كم" else "km", 0)
             "odometer" -> Triple(tileLabel(key),
                 (ExtraData.odometerKm ?: prefs().getFloat("internal_odo_km", 0f).toDouble())
-                    .let { "%.0f ".format(it) + if (ar) "كم" else "km" }, false)
+                    .let { "%.0f ".format(it) + if (ar) "كم" else "km" }, 0)
             else -> {
                 val def = ExtraPids.byCode(key)
-                if (def == null) Triple(key, "--", false)
+                if (def == null) Triple(key, "--", 0)
                 else Triple(def.label, ExtraData.values[def.code]?.let { v ->
                     (if (v == v.toLong().toDouble() && kotlin.math.abs(v) >= 10) v.toLong().toString() else "%.1f".format(v)) +
                         if (def.unit.isEmpty()) "" else " " + def.unitLabel
-                } ?: "--", false)
+                } ?: "--", if (key == "012F") 0xFFFFD600.toInt() else 0)
             }
         }
     }
@@ -806,6 +822,7 @@ class MainActivity : Activity() {
     private fun playTrack(idx: Int) {
         if (!ensureTracks()) return
         trackIdx = ((idx % tracks.size) + tracks.size) % tracks.size
+        prefs().edit().putInt("music_track_idx", trackIdx).apply()
         val tr = tracks[trackIdx]
         runCatching {
             player?.release()
@@ -825,6 +842,18 @@ class MainActivity : Activity() {
             }.getOrNull()
             dashboard.invalidate()
         }.onFailure { toast(if (S.arabic) "ما قدرنا نشغّل الملف" else "Could not play this file") }
+    }
+    private fun autoPlayMusic() {
+        if (musicAutoStarted) return
+        musicAutoStarted = true
+        runCatching {
+            val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+            am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, 3, 0)
+        }
+        android.os.Handler(mainLooper).postDelayed({
+            if (player?.isPlaying != true && ensureTracks())
+                playTrack(prefs().getInt("music_track_idx", 0))
+        }, 1500)
     }
     private fun toggleMusic() {
         val p = player
@@ -1995,7 +2024,7 @@ gravity = Gravity.CENTER
     private fun tripCsv(trip: Trip): String {
         val sb = StringBuilder()
         sb.appendLine("# Ben Prado trip export")
-        sb.appendLine("# HOW TO READ: ECU km counts only while Bluetooth connected and stops on disconnect. GPS km is independent and keeps counting during Bluetooth disconnect (app+GPS running). ECU<GPS after disconnect is EXPECTED, NOT a faulty car speedometer/odometer. Merged km = ECU while connected + GPS only while disconnected, no double counting; fuel range/Trip A decrease by merged km. GPS reliable outdoors, may weaken in tunnels/basements.")
+        sb.appendLine("# HOW TO READ: Displayed speed/RPM are ECU PID 010D/010C directly, never GPS. GPS is distance only during Bluetooth disconnect. ECU km counts only while Bluetooth connected and stops on disconnect. GPS km is independent and keeps counting during Bluetooth disconnect (app+GPS running). ECU<GPS after disconnect is EXPECTED, NOT a faulty car speedometer/odometer. Merged km = ECU while connected + GPS only while disconnected, no double counting; fuel range/Trip A decrease by merged km. GPS reliable outdoors, may weaken in tunnels/basements.")
         sb.appendLine("# merged_km,${"%.2f".format(trip.mergedDistanceKm)},ecu_segment_km,${"%.2f".format(trip.ecuSegmentKm)},gps_segment_km,${"%.2f".format(trip.gpsSegmentKm)},bluetooth_disconnects,${trip.disconnects.size}")
         trip.disconnects.forEachIndexed { i, p ->
             sb.appendLine("# disconnect_${i + 1},start_ms,${p.startMs},end_ms,${p.endMs},gps_km_during,${"%.2f".format(p.gpsKmDuring)}")
@@ -2012,7 +2041,7 @@ gravity = Gravity.CENTER
 
     private fun tripJson(trip: Trip): String = org.json.JSONObject()
         .put("app", "Ben Prado").put("exportedAt", System.currentTimeMillis())
-        .put("howToReadDistances", "ECU km counts only while Bluetooth connected and stops on disconnect. GPS km is independent and keeps counting during Bluetooth disconnect (app+GPS running). ECU<GPS after disconnect is EXPECTED and NOT a faulty car speedometer/odometer. Merged km = ECU while connected + GPS only while disconnected (no double counting, source per part in trip.distanceSegments); fuel range/Trip A decrease by merged km. GPS reliable outdoors, may weaken/drop in tunnels/basements/underground parking.")
+        .put("displayedSpeedSource", "ECU PID 010D direct; GPS never drives the speedometer, GPS distance only while Bluetooth disconnected").put("howToReadDistances", "Displayed speed/RPM are ECU PID 010D/010C directly, never GPS. GPS is distance only during Bluetooth disconnect. ECU km counts only while Bluetooth connected and stops on disconnect. GPS km is independent and keeps counting during Bluetooth disconnect (app+GPS running). ECU<GPS after disconnect is EXPECTED and NOT a faulty car speedometer/odometer. Merged km = ECU while connected + GPS only while disconnected (no double counting, source per part in trip.distanceSegments); fuel range/Trip A decrease by merged km. GPS reliable outdoors, may weaken/drop in tunnels/basements/underground parking.")
         .put("odometer", org.json.JSONObject()
             .put("ecuOdometerKm_01A6", ExtraData.odometerKm ?: org.json.JSONObject.NULL)
             .put("distanceSinceCodesClearedKm_0131", ExtraData.distSinceClearKm ?: org.json.JSONObject.NULL)

@@ -658,7 +658,7 @@ object ObdHub {
             val pool = ExtraPids.all.filter {
                 it.code in ExtraData.responded || sup0 == null || sup0.contains(it.pidByte)
             }
-            val secondary = listOf("0105", "0110", "0106", "0107", "0111", "ATRV")
+            val secondary = listOf("0110", "0106", "0105", "0107", "0111", "012F", "ATRV")
             var altSpeed = false
             while (running && gen == generation && transport === t) {
                 if (t.dead) throw java.io.IOException("BLE disconnected")
@@ -666,24 +666,36 @@ object ObdHub {
                 // --- أولوية قصوى: دورات + سرعة، طلب واحد فقط في الدورة ---
                 var rpmRaw: Int? = null
                 var speedRaw: Int? = null
+                var mafRaw: Double? = null
+                var coolantRaw: Int? = null
+                var throttleRaw: Double? = null
                 if (batchOk != false) {
                     // طلب CAN مجمّع واحد 010C0D — مهلة أرحم 300ms مع الكلون
-                    val raw = runCatching { t.send("010C0D", 300) }.getOrNull().orEmpty()
+                    val raw = runCatching { t.send("010C0D051011", 220) }.getOrNull().orEmpty()
                     if (!raw.contains("ERROR", true) && !raw.contains("UNABLE", true)) {
                         rpmRaw = parsePidLines(raw, "010C").firstOrNull()
                             ?.takeIf { it.size >= 2 }?.let { (it[0] * 256 + it[1]) / 4 }
                         speedRaw = parsePidLines(raw, "010D").firstOrNull()?.firstOrNull()
+                        coolantRaw = parsePidLines(raw, "0105").firstOrNull()?.firstOrNull()?.minus(40)
+                        mafRaw = parsePidLines(raw, "0110").firstOrNull()?.takeIf { it.size >= 2 }?.let { (it[0] * 256.0 + it[1]) / 100.0 }
+                        throttleRaw = parsePidLines(raw, "0111").firstOrNull()?.firstOrNull()?.let { it * 100.0 / 255.0 }
                     }
                     if (rpmRaw != null && speedRaw != null) batchOk = true
-                    else if (batchOk == null) batchOk = false  // ECU/قطعة لا تدعم التجميع
+                    else if (batchOk == null) {
+                        val raw2 = runCatching { t.send("010C0D", 220) }.getOrNull().orEmpty()
+                        rpmRaw = parsePidLines(raw2, "010C").firstOrNull()?.takeIf { it.size >= 2 }?.let { (it[0] * 256 + it[1]) / 4 }
+                        speedRaw = parsePidLines(raw2, "010D").firstOrNull()?.firstOrNull()
+                        batchOk = rpmRaw != null && speedRaw != null
+                        if (!batchOk) batchOk = false
+                    }
                 }
                 if (batchOk == false) {
                     // بديل: طلب واحد متناوب فقط (سرعة، دورات، سرعة...) ونشر فوري،
                     // بدل طلبين متسلسلين يحجبان بعضهما. السرعة أولًا.
                     if (altSpeed) {
-                        rpmRaw = readPid(t, "010C", 300) { b -> (b[0] * 256 + b[1]) / 4 }
+                        rpmRaw = readPid(t, "010C", 180) { b -> (b[0] * 256 + b[1]) / 4 }
                     } else {
-                        speedRaw = readPid(t, "010D", 300) { b -> b[0] }
+                        speedRaw = readPid(t, "010D", 180) { b -> b[0] }
                     }
                     altSpeed = !altSpeed
                 }
@@ -703,20 +715,23 @@ object ObdHub {
                 }
                 var next = state.copy(
                     statusCode = StatusCode.CONNECTED, detail = t.name, connected = true,
-                    rpm = rpmRaw ?: state.rpm, speed = speedRaw ?: state.speed
+                    rpm = rpmRaw ?: state.rpm, speed = speedRaw ?: state.speed,
+                    maf = mafRaw ?: state.maf, coolant = coolantRaw ?: state.coolant,
+                    throttle = throttleRaw ?: state.throttle
                 )
                 publish(next)                 // رسم فوري بأحدث قيمة، بدون تكديس
                 TripRecorder.onSample(next)
 
                 // --- قيمة ثانوية واحدة كل ثانية فقط، وبينها دورات سرعة كثيرة ---
-                if (System.currentTimeMillis() - lastSecondaryAt >= 1000) {
+                if (System.currentTimeMillis() - lastSecondaryAt >= 700) {
                     lastSecondaryAt = System.currentTimeMillis()
                     when (val code = secondary[secondaryIdx++ % secondary.size]) {
-                    "0105" -> readPid(t, code, 200) { b -> b[0] - 40 }?.let { next = next.copy(coolant = it) }
-                    "0110" -> readPid(t, code, 200) { b -> (b[0] * 256.0 + b[1]) / 100.0 }?.let { next = next.copy(maf = it) }
-                    "0106" -> readPid(t, code, 200) { b -> (b[0] - 128) * 100.0 / 128.0 }?.let { next = next.copy(stft = it) }
-                    "0107" -> readPid(t, code, 200) { b -> (b[0] - 128) * 100.0 / 128.0 }?.let { next = next.copy(ltft = it) }
-                    "0111" -> readPid(t, code, 200) { b -> b[0] * 100.0 / 255.0 }?.let { next = next.copy(throttle = it) }
+                    "0105" -> readPid(t, code, 150) { b -> b[0] - 40 }?.let { next = next.copy(coolant = it) }
+                    "0110" -> readPid(t, code, 150) { b -> (b[0] * 256.0 + b[1]) / 100.0 }?.let { next = next.copy(maf = it) }
+                    "0106" -> readPid(t, code, 150) { b -> (b[0] - 128) * 100.0 / 128.0 }?.let { next = next.copy(stft = it) }
+                    "0107" -> readPid(t, code, 150) { b -> (b[0] - 128) * 100.0 / 128.0 }?.let { next = next.copy(ltft = it) }
+                    "0111" -> readPid(t, code, 150) { b -> b[0] * 100.0 / 255.0 }?.let { next = next.copy(throttle = it) }
+                    "012F" -> readPid(t, code, 150) { b -> b[0] * 100.0 / 255.0 }?.let { v -> ExtraData.values = ExtraData.values + ("012F" to v); if ("012F" !in ExtraData.responded) ExtraData.responded = ExtraData.responded + "012F" }
                     "ATRV" -> runCatching {
                         t.send("ATRV", 200).replace(Regex("[^0-9.]"), "").takeIf { it.isNotEmpty() }?.plus("V")
                     }.getOrNull()?.let { next = next.copy(voltage = it) }
@@ -725,7 +740,7 @@ object ObdHub {
                 }
 
                 // --- حساس إضافي واحد كل 3 ثوانٍ (لا يحجب العدادات) ---
-                if (pool.isNotEmpty() && System.currentTimeMillis() - lastExtraAt >= 3000) {
+                if (pool.isNotEmpty() && System.currentTimeMillis() - lastExtraAt >= 6000) {
                     lastExtraAt = System.currentTimeMillis()
                     val def = pool[extraIdx % pool.size]; extraIdx++
                     val v = readPid(t, def.code, 250) { b -> def.decode(b) }
@@ -768,7 +783,7 @@ object ObdHub {
                 // بندر: رجّع السرعات القديمة السمحه ~90ms للسرعة والدورات،
                 // طالما الاتصال ثابت وانتظار السويتش ما بيتكسر. لو الطلب
                 // نفسه أخد أطول، ما في نوم إضافي فوقه.
-                val remainMs = 90L - (System.currentTimeMillis() - cycleStartAt)
+                val remainMs = 60L - (System.currentTimeMillis() - cycleStartAt)
                 if (remainMs > 0) Thread.sleep(remainMs)
             }
         } catch (e: Exception) {

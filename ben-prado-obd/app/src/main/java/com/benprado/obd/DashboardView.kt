@@ -38,7 +38,7 @@ class DashboardView(context: Context) : View(context) {
         set(value) { field = value; postInvalidate() }
 
     // v24 تنعيم العدادات: القيمة المعروضة تلحق القراية الحقيقية بسلاسة
-    // (ثابت زمني ~120ms) بدل القفز طق طق، بدون تجاوز الهدف أبدًا —
+    // (ثابت زمني ~45ms) بدل القفز طق طق، بدون تجاوز الهدف أبدًا —
     // فما في قيمة وهمية بعيدة عن الحقيقية ولا تأخير محسوس.
     private var dispSpeed = -1f
     private var dispRpm = -1f
@@ -52,7 +52,7 @@ class DashboardView(context: Context) : View(context) {
         val dt = (now - lastFrameAt).coerceIn(0L, 250L).toFloat()
         lastFrameAt = now
         if (dt > 0f) {
-            val k = 1f - kotlin.math.exp(-dt / 120f)
+            val k = 1f - kotlin.math.exp(-dt / 45f)
             dispSpeed += (tSpeed - dispSpeed) * k
             dispRpm += (tRpm - dispRpm) * k
             if (abs(tSpeed - dispSpeed) < 0.05f) dispSpeed = tSpeed
@@ -76,7 +76,7 @@ class DashboardView(context: Context) : View(context) {
     var rangeLine: String = ""
     var fillLine: String = ""
     // بلاطات وملخص قابلان للتخصيص من MainActivity (عنوان، قيمة، تنبيه/لون)
-    var tilesData: List<Triple<String, String, Boolean>> = emptyList()
+    var tilesData: List<Triple<String, String, Int>> = emptyList()
     var summaryData: List<Triple<String, String, Int>> = emptyList()
     // مشغل الموسيقى/القرآن
     var musicTitle: String = ""
@@ -502,24 +502,26 @@ class DashboardView(context: Context) : View(context) {
     private fun drawTiles(c: Canvas, x: Float, y: Float, w: Float, h: Float) {
         val throttleTxt = if (state.throttle >= 0) "${"%.0f".format(state.throttle)}%" else "--"
         val tiles = tilesData.ifEmpty { listOf(
-            Triple(S.coolant, FuelCalc.tempDisplay(state.coolant), state.coolant >= 98),
-            Triple(S.maf, "%.1f ".format(state.maf) + if (S.arabic) "غ/ث" else "g/s", false),
-            Triple(S.stft, "%.1f%%".format(state.stft), abs(state.stft) > 10),
-            Triple(S.ltft, "%.1f%%".format(state.ltft), abs(state.ltft) > 10),
-            Triple(S.throttle, throttleTxt, state.throttle >= 70),
-            Triple(S.battery, state.voltage, false)
+            Triple(S.coolant, FuelCalc.tempDisplay(state.coolant), if (state.coolant >= 98) 0xFFFF5252.toInt() else 0),
+            Triple(S.maf, "%.1f ".format(state.maf) + if (S.arabic) "غ/ث" else "g/s", 0),
+            Triple(S.stft, "%.1f%%".format(state.stft), if (abs(state.stft) > 10) 0xFFFF5252.toInt() else 0),
+            Triple(S.ltft, "%.1f%%".format(state.ltft), if (abs(state.ltft) > 10) 0xFFFF5252.toInt() else 0),
+            Triple(S.throttle, throttleTxt, if (state.throttle >= 70) 0xFFFF5252.toInt() else 0),
+            Triple(S.battery, state.voltage, 0)
         ) }
         tileRects.clear()
         val cols = 3; val gap = 10f
         val tw = (w - gap * (cols - 1)) / cols; val th = (h - gap) / 2f
-        tiles.forEachIndexed { i, (label, value, alert) ->
+        tiles.forEachIndexed { i, (label, value, color) ->
             val tx = x + (i % cols) * (tw + gap)
             val ty = y + (i / cols) * (th + gap)
             val rect = RectF(tx, ty, tx + tw, ty + th)
             tileRects.add(rect)
             glass(c, rect, 18f)
-            if (alert) {
-                stroke.color = 0x99FF5A5A.toInt(); stroke.strokeWidth = 1.6f
+            if (color != 0) {
+                // بطاقة منورة بلون القيمة (أخضر/أصفر/أحمر) زي زمان
+                fill.color = (color and 0x00FFFFFF) or 0x33000000; c.drawRoundRect(rect, 18f, 18f, fill)
+                stroke.color = color; stroke.strokeWidth = 2.2f
                 c.drawRoundRect(rect, 18f, 18f, stroke)
             }
             val cxTile = tx + tw / 2f
@@ -532,7 +534,7 @@ class DashboardView(context: Context) : View(context) {
             c.drawText(label, cxTile, ty + th * 0.30f - (lm.ascent + lm.descent) / 2f, text)
             // القيمة: داخل البلاطة حتمًا، متمركزة أفقيًا وعموديًا
             text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-            text.color = if (alert) 0xFFFF8A8A.toInt() else ivory
+            text.color = if (color != 0) color else ivory
             text.textSize = min(84f, th * 0.54f)
             while (text.measureText(value) > tw - 16f && text.textSize > 13f) text.textSize -= 1f
             val vm = text.fontMetrics
