@@ -233,6 +233,10 @@ class MainActivity : Activity() {
             dashboard.dayMode = prefs.getBoolean("day_mode", false)
             updateSportBtn(); refreshSummary(); autoPlayMusic(); runCatching { PrayerAlert.schedule(this) }
             runCatching { startLightSwitchTrial() }
+            // v42: برادو بن واجهة رئيسية (Home) بنفس واجهته الحالية بدون أي
+            // تغيير فيها. مرة واحدة بس بعد التثبيت يطلب دور الـHome من
+            // النظام، ولو رفض/ما نفع ما بيكرر ولا بيزعج.
+            window.decorView.postDelayed({ runCatching { requestHomeRoleOnce() } }, 1200)
             // تحديث سعر 91 رسميًا عند وجود نت (صامت، لا يعطّل ولا يغيّر اليدوي)
             FuelPriceUpdater.maybeUpdate(this) { price ->
                 runOnUiThread {
@@ -255,6 +259,44 @@ class MainActivity : Activity() {
             }
             setContentView(tv)
         }
+    }
+
+    // ===== v42: HOME launcher بس — الواجهة الحالية زي ما هي =====
+    private fun isDefaultHome(): Boolean = runCatching {
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        packageManager.resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY)
+            ?.activityInfo?.packageName == packageName
+    }.getOrDefault(false)
+
+    private fun requestHomeRoleOnce() {
+        val prefs = getSharedPreferences("benprado", MODE_PRIVATE)
+        if (isDefaultHome() || prefs.getBoolean("home_role_asked_v42", false)) return
+        prefs.edit().putBoolean("home_role_asked_v42", true).apply()
+        // Android 10+: طلب دور الواجهة الرئيسية مباشرة من النظام
+        if (Build.VERSION.SDK_INT >= 29) {
+            val roleManager = getSystemService(android.app.role.RoleManager::class.java)
+            if (roleManager != null &&
+                roleManager.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME) &&
+                !roleManager.isRoleHeld(android.app.role.RoleManager.ROLE_HOME)) {
+                if (runCatching {
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(
+                            roleManager.createRequestRoleIntent(
+                                android.app.role.RoleManager.ROLE_HOME), 4201)
+                        true
+                    }.getOrDefault(false)) return
+            }
+        }
+        // شاشات ما فيها دور Home: إعدادات الواجهة الرئيسية، ولو ما في
+        // بيضغط زر Home في الشاشة ويختار «برادو بن» + «دائمًا».
+        runCatching { startActivity(Intent(Settings.ACTION_HOME_SETTINGS)) }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        // لو برادو بن هو الواجهة الرئيسية، الرجوع يفضل في العدادات
+        if (isDefaultHome()) return
+        @Suppress("DEPRECATION") super.onBackPressed()
     }
 
     private lateinit var contentCol: LinearLayout
