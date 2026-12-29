@@ -642,6 +642,7 @@ object ObdHub {
             ConnDiag.attemptStage("ELM_INITIALIZED", elmReply.replace(Regex("\\s+"), " ").take(80))
             publishConn(ConnPhase.CONNECTING_ECU, "جاري الاتصال بكمبيوتر السيارة ECU…")
             var ecuOk = negotiateProtocol(t)
+            var waitProbes = 0
             while (!ecuOk) {
                 if (!running || gen != generation) throw java.io.IOException("stopped")
                 if (t.dead) throw java.io.IOException("BLE disconnected while waiting ignition")
@@ -649,12 +650,28 @@ object ObdHub {
                 publishConn(ConnPhase.WAITING_IGNITION,
                     if (S.arabic) "منتظر تدوير المحرك…" else "Waiting for engine start…")
                 ConnDiag.attemptStage("WAITING_IGNITION", "ECU silent (switch only?), BLE kept open, re-probing")
-                Thread.sleep(4000)
-                // فحص خفيف بالمحفوظ/6 أولًا؛ لو رد، التفاوض الكامل ينجح طوالي
-                val probeProto = ConnDiag.savedProtocol.ifBlank { "6" }
-                runCatching { diagSend(t, "ATSP$probeProto", 1200) }
-                val probe = runCatching { diagSend(t, "0100", 3500) }.getOrDefault("")
-                if (parsePidLines(probe, "0100").isNotEmpty()) ecuOk = negotiateProtocol(t)
+                Thread.sleep(1500)
+                waitProbes++
+                // v40: برادو بندر بروتوكوله ATSP3 = KWP 5-baud، وتهيئته
+                // البطيئة بتاخد أكثر من مهلة الفحص القديمة 3.5 ثانية،
+                // والقطعة بعد محاولات فاشلة والمحرك طافي ممكن تعلّق في
+                // حالة بحث فاشلة فما ترد حتى بعد التدوير. العلاج: فحص
+                // المحفوظ بمهلة صبورة 8 ثوانٍ، وكل 3 فحوصات فاشلة إعادة
+                // تهيئة كاملة ATZ + الإعدادات + تفاوض كامل من جديد.
+                if (waitProbes % 3 == 0) {
+                    ConnDiag.event("waiting_reinit", "ATZ + settings + full negotiate after $waitProbes failed probes")
+                    runCatching { diagSend(t, "ATZ", 2500) }
+                    Thread.sleep(600)
+                    listOf("ATE0", "ATL0", "ATS0", "ATH1", "ATAT1", "ATST32").forEach {
+                        runCatching { diagSend(t, it, 800) }
+                    }
+                    ecuOk = negotiateProtocol(t)
+                } else {
+                    val probeProto = ConnDiag.savedProtocol.ifBlank { "6" }
+                    runCatching { diagSend(t, "ATSP$probeProto", 1200) }
+                    val probe = runCatching { diagSend(t, "0100", 8000) }.getOrDefault("")
+                    if (parsePidLines(probe, "0100").isNotEmpty()) ecuOk = negotiateProtocol(t)
+                }
             }
             publish(state.copy(statusCode = StatusCode.CONNECTED, detail = t.name, connected = true))
             ConnDiag.attemptEcuConnected(ExtraData.protocol)
@@ -728,6 +745,12 @@ object ObdHub {
                         publishConn(ConnPhase.WAITING_IGNITION,
                             if (S.arabic) "منتظر تدوير المحرك…" else "Waiting for engine start…")
                         ConnDiag.attemptStage("WAITING_IGNITION", "readings silent, BLE kept open")
+                        // v40: سكوت طويل جدًا ممكن يعني القطعة علّقت في
+                        // حالة KWP فاشلة وما حترد حتى بعد التدوير. بعد
+                        // ~دقيقة سكوت نعيد الاتصال من الصفر (ATZ + تفاوض)
+                        // بدل الانتظار للأبد.
+                        if (deadCycles >= 60) throw java.io.IOException(
+                            "ECU silent too long — full reconnect to re-init adapter")
                         Thread.sleep(1000)
                     }
                 } else {
