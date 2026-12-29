@@ -77,9 +77,12 @@ class MainActivity : Activity() {
     private var uiPending = false
     private var lastUiAt = 0L
     private var lastSlowUiAt = 0L
+    private var lastTilesAt = 0L
     private var lastSummaryAt = 0L
     private var lastCumKm = -1.0
     private var lastKml: Double? = null
+    private var fuelLowCache: Pair<Boolean, String>? = null
+    private var fuelLowCacheAt = 0L
     private var musicAutoStarted = false
     private val ackedWarnings = mutableSetOf<String>()
     // مشغل الموسيقى المحلي
@@ -245,19 +248,24 @@ class MainActivity : Activity() {
         setContentView(root)
         applyLanguage(root)
 
-        // تحديث واجهة مدمج كل ~150ms بأحدث قراية فقط (v24: إيقاع معتدل أخف، وتنعيم العدادات داخل DashboardView): لا تكديس ولا تجميد شاشة،
-        // والحاجات الثقيلة (تحذير/لمبة/ملخص) مرة كل ثانية/5 ثوانٍ.
+        // v34: عدادات 90ms وقت الاتصال والحركة فقط، و150ms في الوقوف/الانتظار.
+        // البطاقات أبطأ (300ms) والحاجات الثقيلة كل ثانية/5 دقائق، فلا ثقل إضافي.
+        // ملحوظة: 90ms إيقاع عرض؛ زمن رد ELM/KWP نفسه قد يكون أطول ولا يُختصر بالعرض.
         ObdHub.listener = { s ->
             val now = System.currentTimeMillis()
-            if (now - lastUiAt >= 150 || !uiPending) {
+            val uiInterval = if (s.connected && (s.speed > 0 || s.rpm > 400)) 90L else 150L
+            if (now - lastUiAt >= uiInterval || !uiPending) {
             uiPending = true
-            val delay = maxOf(0L, 150 - (now - lastUiAt))
+            val delay = maxOf(0L, uiInterval - (now - lastUiAt))
             android.os.Handler(mainLooper).postDelayed({
                 uiPending = false; lastUiAt = System.currentTimeMillis()
                 runCatching {
                     val cur = ObdHub.state
                     dashboard.state = cur
-                    updateDashboardData(cur)
+                    if (System.currentTimeMillis() - lastTilesAt >= 300) {
+                        lastTilesAt = System.currentTimeMillis()
+                        updateDashboardData(cur)
+                    }
                     statusView.text = S.statusText(cur)
                     statusView.setTextColor(if (cur.connected) 0xFF22C55E.toInt() else 0xFFD8B36A.toInt())
                     if (System.currentTimeMillis() - lastSlowUiAt >= 1000) {
@@ -555,17 +563,22 @@ class MainActivity : Activity() {
             "${"%.1f".format(kmls.last())} ${if (ar) "كم/لتر" else "km/L"}" else "--"
         // شريط تحت حسب اختيار بندر، والاستهلاك ملون حسب الصرفية
         val st = ObdHub.state
-        val kmlRaw = FuelCalc.kmPerLiter(st.maf, st.speed)?.takeIf { it in 1.0..30.0 }
+        // في السلنسي/الوقوف km/L غير معرّفة (سرعة صفر): لا قيمة قديمة ولا متوسط.
+        val kmlRaw = if (st.connected && st.speed >= 5)
+            FuelCalc.kmPerLiter(st.maf, st.speed)?.takeIf { it in 1.0..30.0 } else null
         if (kmlRaw != null) lastKml = if (lastKml == null) kmlRaw else lastKml!! * 0.7 + kmlRaw * 0.3
-        val kmlNow = kmlRaw ?: lastKml ?: avgKml
-        // رقم الاستهلاك بس: أخضر لو الصرفية كويسة، برتقالي لو عالية — البطاقة عادية
-        val kmlColor = if (kmlNow >= 7.0) 0xFF00E676.toInt() else 0xFFFF9800.toInt()
+        val kmlNow = kmlRaw?.let { lastKml ?: it }
+        val kmlColor = when {
+            kmlNow == null -> 0xFF9AA7B4.toInt()
+            kmlNow >= 7.0 -> 0xFF00E676.toInt()
+            else -> 0xFFFF9800.toInt()
+        }
         dashboard.summaryData = homeSummary().map { key ->
             when (key) {
                 "range" -> Triple(summaryLabel(key), dashboard.rangeLine, 0)
                 "lastFill" -> Triple(summaryLabel(key),
                     entries.lastOrNull()?.let { "%.0f ".format(it.amount) + if (ar) "ريال • %.0f لتر".format(it.liters) else "QAR • %.0f L".format(it.liters) } ?: "--", 0)
-                "kml" -> Triple(summaryLabel(key), "%.1f".format(kmlNow), kmlColor)
+                "kml" -> Triple(summaryLabel(key), kmlNow?.let { "%.1f".format(it) } ?: "--", kmlColor)
                 "tripA" -> Triple("Trip A", "%.0f ".format(prefs().getFloat("trip_a_km", 0f)) + if (ar) "كم" else "km", 0)
                 "tripB" -> Triple("Trip B", "%.0f ".format(prefs().getFloat("trip_b_km", 0f)) + if (ar) "كم" else "km", 0)
                 "odometer" -> Triple(summaryLabel(key),
@@ -708,11 +721,17 @@ class MainActivity : Activity() {
             "throttle" -> Triple(tileLabel(key), if (st.throttle >= 0) "%.0f%%".format(st.throttle) else "--", if (st.throttle >= 70) 0xFFFF5252.toInt() else 0)
             "battery" -> Triple(tileLabel(key), st.voltage, 0)
             "kml" -> {
-                val raw = FuelCalc.kmPerLiter(st.maf, st.speed)?.takeIf { it in 1.0..30.0 }
+                val raw = if (st.connected && st.speed >= 5)
+                    FuelCalc.kmPerLiter(st.maf, st.speed)?.takeIf { it in 1.0..30.0 } else null
                 if (raw != null) lastKml = if (lastKml == null) raw else lastKml!! * 0.7 + raw * 0.3
-                val kml = raw ?: lastKml ?: 7.0
-                val color = when { kml >= 8.0 -> 0xFF00E676.toInt(); kml >= 6.0 -> 0xFFFFD600.toInt(); else -> 0xFFFF9800.toInt() }
-                Triple(tileLabel(key), "%.1f".format(kml), color)
+                val kml = raw?.let { lastKml ?: it }
+                val color = when {
+                    kml == null -> 0xFF9AA7B4.toInt()
+                    kml >= 8.0 -> 0xFF00E676.toInt()
+                    kml >= 6.0 -> 0xFFFFD600.toInt()
+                    else -> 0xFFFF9800.toInt()
+                }
+                Triple(tileLabel(key), kml?.let { "%.1f".format(it) } ?: "--", color)
             }
             "fuelLevel" -> {
                 val lvl = ExtraData.values["012F"]
@@ -1861,7 +1880,7 @@ gravity = Gravity.CENTER
     private fun showTrackMap() {
         val ar = S.arabic
         val trips = (listOfNotNull(TripRecorder.current) + TripRecorder.listTrips())
-            .filter { it.gpsPoints.size >= 2 }
+            .filter { it.gpsPoints.size >= 2 }.take(5)
         if (trips.isEmpty()) {
             AlertDialog.Builder(this).setTitle(if (ar) "🗺 مسارات GPS" else "🗺 GPS tracks")
                 .setMessage(if (ar) "لا مسارات مسجلة بعد. امشِ مشوار والGPS شغال وحتظهر هنا."
@@ -1869,7 +1888,12 @@ gravity = Gravity.CENTER
                 .setPositiveButton(S.ok, null).showRtl(); return
         }
         val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        container.addView(TrackMapView(this, trips.map { it.gpsPoints }),
+        container.addView(TrackMapView(this, trips.map { tr ->
+            val pts = tr.gpsPoints
+            if (pts.size <= 800) pts else pts.filterIndexed { i, _ ->
+                i == 0 || i == pts.lastIndex || i % (pts.size / 800 + 1) == 0
+            }
+        }),
             LinearLayout.LayoutParams(-1, dp(420)))
         val info = trips.joinToString("\n") { tr ->
             "${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(tr.startMs))} • " +
@@ -2022,6 +2046,13 @@ gravity = Gravity.CENTER
 
     /** لمبة البنزين: تولع لو مستوى الوقود 012F منخفض، وإلا تقدير من الاستهلاك. */
     private fun fuelLow(): Pair<Boolean, String> {
+        val now = System.currentTimeMillis()
+        fuelLowCache?.takeIf { now - fuelLowCacheAt < 30_000 }?.let { return it }
+        val result = fuelLowUncached()
+        fuelLowCache = result; fuelLowCacheAt = now
+        return result
+    }
+    private fun fuelLowUncached(): Pair<Boolean, String> {
         val level = ExtraData.values["012F"]
         if (level != null) return (level < 15.0) to
             (if (S.arabic) "مستوى الوقود ${"%.0f".format(level)}%" else "Fuel level ${"%.0f".format(level)}%")
@@ -2179,6 +2210,7 @@ gravity = Gravity.CENTER
     private fun showExport() {
         val ar = S.arabic
         val items = arrayOf(
+            "🤖 " + if (ar) "حلّل بالذكاء الاصطناعي (نفس ملف التقرير)" else "AI analysis (same report file)",
             "🧭 " + if (ar) "بيانات الرحلة CSV" else "Trip data CSV",
             "🧭 " + if (ar) "بيانات الرحلة JSON" else "Trip data JSON",
             "📊 " + if (ar) "كل البيانات الحية CSV" else "All live data CSV",
@@ -2191,20 +2223,25 @@ gravity = Gravity.CENTER
             .setTitle(if (ar) "تصدير البيانات" else "Export data")
             .setItems(items) { _, which ->
                 val trip = latestTrip()
+                if (which == 0) {
+                    if (trip == null) toast(if (ar) "لا رحلة بعد" else "No trip yet")
+                    else shareTrip(trip)
+                    return@setItems
+                }
                 val (name, mime, content) = when (which) {
-                    0 -> Triple("ben-prado-trip.csv", "text/csv", trip?.let { tripCsv(it) })
-                    1 -> Triple("ben-prado-trip.json", "application/json", trip?.let { tripJson(it) })
-                    2 -> Triple("ben-prado-all-data.csv", "text/csv", allDataCsv())
-                    3 -> Triple("ben-prado-all-data.json", "application/json", allDataJson())
+                    1 -> Triple("ben-prado-trip.csv", "text/csv", trip?.let { tripCsv(it) })
+                    2 -> Triple("ben-prado-trip.json", "application/json", trip?.let { tripJson(it) })
+                    3 -> Triple("ben-prado-all-data.csv", "text/csv", allDataCsv())
+                    4 -> Triple("ben-prado-all-data.json", "application/json", allDataJson())
                     else -> Triple("ben-prado-export.json", "application/json", everythingJson())
                 }
-                if (which == 5) {
+                if (which == 6) {
                     if (trip == null || trip.gpsPoints.isEmpty())
                         toast(if (ar) "لا مسار GPS بعد — فعّل الموقع وسُق" else "No GPS track yet — enable location and drive")
                     else chooseExportAction("ben-prado-track.gpx", "application/gpx+xml", TripRecorder.toGpx(trip))
                     return@setItems
                 }
-                if (which == 6) {
+                if (which == 7) {
                     if (trip == null) toast(if (ar) "لا رحلة بعد" else "No trip yet")
                     else shareTripFiles(trip)
                     return@setItems
@@ -2730,8 +2767,12 @@ class TrackMapView(context: Context, private val tracks: List<List<GpsPoint>>) :
             canvas.drawCircle(x(track.last().lon), y(track.last().lat), 9f, paint)
             paint.style = Paint.Style.STROKE
         }
-        paint.style = Paint.Style.FILL; paint.color = 0xFF9AA7B4.toInt(); paint.textSize = 26f
+        paint.style = Paint.Style.FILL; paint.textSize = 26f
         paint.textAlign = Paint.Align.LEFT
-        canvas.drawText("N ↑  ● start  ● end", pad, 30f, paint)
+        paint.color = 0xFFFFFFFF.toInt(); canvas.drawText("N ↑", pad, 30f, paint)
+        paint.color = 0xFF00E676.toInt()
+        canvas.drawText(if (S.arabic) "● البداية" else "● start", pad + 70f, 30f, paint)
+        paint.color = 0xFFFF2D2D.toInt()
+        canvas.drawText(if (S.arabic) "● النهاية" else "● end", pad + 230f, 30f, paint)
     }
 }

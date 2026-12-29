@@ -186,7 +186,7 @@ class DashboardView(context: Context) : View(context) {
             dispRpm / 6000f, "${kotlin.math.round(dispRpm).toInt()}", S.rpm, state.rpm > 4500, false)
         // إطارات تنعيم ~30fps لمنطقتي الشريطين فقط (أخف على الشاشة)،
         // وتقف أول ما القيمة المعروضة توصل القراية الحقيقية.
-        // v33: لا إعادة رسم إضافية للتنعيم — تحديث القرايات كل 150ms يقود
+        // v33: لا إعادة رسم إضافية للتنعيم — تحديث العدادات كل 90ms وقت الحركة و150ms في الوقوف يقود
         // الحركة، وإعادة الرسم الجزئية كانت ترسم الشاشة كاملة فعليًا.
         @Suppress("UNUSED_VARIABLE") val unusedAnim = animating
         val cx0 = barW + w * 0.04f; val cw = w - 2 * cx0

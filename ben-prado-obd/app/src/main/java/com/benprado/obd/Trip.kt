@@ -48,6 +48,7 @@ data class Trip(
     var highRpmSec: Long = 0,          // ثواني RPM فوق 3500
     val samples: MutableList<Sample> = mutableListOf(),
     val dtcs: MutableSet<String> = mutableSetOf(),
+    var dtcChecked: Boolean = false,
     val gpsPoints: MutableList<GpsPoint> = mutableListOf(),
     var gpsDistanceKm: Double = 0.0,
     var gpsMaxSpeed: Double = 0.0,
@@ -130,6 +131,7 @@ object TripRecorder {
         trip.maxRpm = maxOf(trip.maxRpm, st.rpm)
         trip.maxCoolant = maxOf(trip.maxCoolant, st.coolant)
         trip.dtcs.addAll(st.dtcs)
+        if (st.dtcChecked) trip.dtcChecked = true
 
         // عيّنة منحنى كل ثانية تقريبًا
         val tSec = (now - trip.startMs) / 1000
@@ -259,7 +261,7 @@ object TripRecorder {
         o.put("starts", trip.starts); o.put("distanceKm", trip.distanceKm).put("fuelLiters", trip.fuelLiters)
         o.put("maxSpeed", trip.maxSpeed); o.put("maxRpm", trip.maxRpm); o.put("maxCoolant", trip.maxCoolant)
         o.put("heavyThrottleSec", trip.heavyThrottleSec); o.put("highRpmSec", trip.highRpmSec)
-        o.put("dtcs", JSONArray(trip.dtcs.toList()))
+        o.put("dtcs", JSONArray(trip.dtcs.toList())); o.put("dtcChecked", trip.dtcChecked)
         val arr = JSONArray()
         for (s in trip.samples) {
             arr.put(JSONArray().put(s.tSec).put(s.rpm).put(s.speed).put(s.coolant)
@@ -303,6 +305,7 @@ object TripRecorder {
         )
         val d = o.optJSONArray("dtcs")
         if (d != null) for (i in 0 until d.length()) trip.dtcs.add(d.optString(i))
+        trip.dtcChecked = o.optBoolean("dtcChecked", trip.dtcs.isNotEmpty())
         val arr = o.optJSONArray("samples")
         if (arr != null) for (i in 0 until arr.length()) {
             val a = arr.optJSONArray(i) ?: continue
@@ -365,7 +368,22 @@ object TripAnalysis {
         if (trip.dtcs.isNotEmpty()) add(
             "أكواد أعطال مسجلة: ${trip.dtcs.joinToString()} — راجع وصفها في شاشة الأعطال.",
             "Stored fault codes: ${trip.dtcs.joinToString()} — see descriptions on the faults screen."
-        ) else add("لا أكواد أعطال مسجلة في هذه الرحلة.", "No fault codes recorded on this trip.")
+        ) else if (trip.dtcChecked) add(
+            "فحص الأعطال اليدوي لم يجد أكوادًا.",
+            "Manual fault scan found no codes."
+        ) else add(
+            "الأعطال لم تُفحص في هذه الرحلة (الفحص يدوي عند الدوس فقط)، فلا نستنتج غيابها.",
+            "Faults were not scanned on this trip (manual tap only), so absence is not concluded."
+        )
+        val rpmSamples = trip.samples.count { it.rpm > 400 }
+        if (trip.samples.isNotEmpty() && rpmSamples == 0) add(
+            "كل عينات الدورات صفر رغم قيم أخرى ثابتة: قراءات السرعة/الدورات لم تصل أو كانت قديمة، فلا يُحكم على الاستهلاك كم/لتر في السلنسي؛ يظهر -- حتى تتحرك العربية.",
+            "All RPM samples are zero while other values are constant: speed/RPM did not arrive or were stale, so idle km/L is not judged; it shows -- until moving."
+        )
+        if (trip.gpsMaxSpeed >= 5 && trip.maxSpeed == 0) add(
+            "GPS رأى حركة (${"%.0f".format(trip.gpsMaxSpeed)} كم/س) وسرعة الكمبيوتر صفر: المسافة المدمجة قد تنقص، وده خلل قراية لا دليل عطل عداد العربية.",
+            "GPS saw movement (${"%.0f".format(trip.gpsMaxSpeed)} km/h) while ECU speed was zero: merged distance may undercount; this is a reading gap, not proof of a faulty car speedometer."
+        )
 
         when {
             trip.maxCoolant >= 105 -> add(
@@ -505,7 +523,11 @@ object TripAnalysis {
         sb.appendLine("RPM أقصى/Max RPM: ${trip.maxRpm} — حرارة قصوى/Max coolant: ${trip.maxCoolant}°C")
         sb.appendLine("مرات التدوير/Engine starts: ${trip.starts}")
         sb.appendLine("دعس قوي >70%/Heavy throttle: ${trip.heavyThrottleSec}s — RPM>3500: ${trip.highRpmSec}s")
-        sb.appendLine("أكواد الأعطال/DTCs: ${if (trip.dtcs.isEmpty()) "none" else trip.dtcs.joinToString()}")
+        sb.appendLine("أكواد الأعطال/DTCs: ${when {
+            trip.dtcs.isNotEmpty() -> trip.dtcs.joinToString()
+            trip.dtcChecked -> "none (manual scan)"
+            else -> "not scanned (manual tap only)"
+        }}")
         sb.appendLine()
         sb.appendLine("تحليل محلي/Local analysis:")
         localFindings(trip).forEach { sb.appendLine("- $it") }
