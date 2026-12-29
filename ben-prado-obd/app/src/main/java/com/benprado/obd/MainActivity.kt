@@ -1158,14 +1158,14 @@ Times are calculated on-device, no internet, and may differ by a minute or two f
 الحالة: ${if (CarTracker.enabled(this)) "التتبع شغال ✓" else "التتبع موقوف"}${if (p.getBoolean("track_parked", false)) " • تنبيه الحركة شغال" else ""}
 آخر موقع: ${if (lastFix > 0) SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(lastFix)) else "لسه ما في"} • نقاط منتظرة الإرسال: ${CarTracker.queuedCount(this)}
 
-كل مستخدم يدخل رقم تلفونه ورمز ربط من عنده هنا، ويدخل نفس الرمز في تطبيق التلفون عشان يشوف العربية. الموقع بيترسل لرابط السيرفر البتكتبه إنت بس، أول ما الشاشة تلقى نت؛ ولو ما في نت النقاط بتتحفظ وتترسل لما يرجع.
+كل مستخدم يدخل رقم تلفونه ورمز ربط من عنده هنا، ويدخل نفس الرمز في تطبيق التلفون عشان يشوف العربية. السيرفر الافتراضي حق أنور شغال automatic بدون ما تدخل حاجة، وتقدر تغيّره يدويًا تحت لو عايز. الموقع بيترسل أول ما الشاشة تلقى نت؛ ولو ما في نت النقاط بتتحفظ وتترسل لما يرجع.
 
 ⚠️ حدود صريحة: التتبع شغال والشاشة شغالة وفيها كهرباء وبرادو بن مفتوح. الشاشة طافية أو البطارية مفصولة أو ما في نت = ما في موقع جديد يوصل تلفونك. للتتبع والعربية مطفية وواقفة لازم جهاز GPS منفصل بشريحة وبطارية.
 """.trimIndent() else """
 Status: ${if (CarTracker.enabled(this)) "Tracking on ✓" else "Tracking off"}${if (p.getBoolean("track_parked", false)) " • movement alert on" else ""}
 Last fix: ${if (lastFix > 0) SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(lastFix)) else "none yet"} • queued points: ${CarTracker.queuedCount(this)}
 
-Each user enters their own phone number and a pairing code here, and the same code in the phone app. Location is sent only to the server URL you enter, as soon as the head unit has internet; offline points are stored and sent when internet returns.
+Each user enters their own phone number and a pairing code here, and the same code in the phone app. The default Anwr server works automatically, nothing to enter, and you can change it manually below. Location is sent as soon as the head unit has internet; offline points are stored and sent when internet returns.
 
 ⚠️ Honest limits: tracking works while the head unit is powered and Ben Prado is open. Screen off, battery disconnected, or no internet = no new location reaches your phone. Tracking a parked, switched-off car needs a separate GPS device with SIM and battery.
 """.trimIndent()
@@ -1175,8 +1175,8 @@ Each user enters their own phone number and a pairing code here, and the same co
         val phoneF = field(if (ar) "رقم تلفونك" else "Your phone number", userPhone(), phone = true)
         val codeF = field(if (ar) "رمز الربط (نفسه في تطبيق التلفون)" else "Pairing code (same in phone app)",
             p.getString("track_code", "") ?: "")
-        val urlF = field(if (ar) "رابط السيرفر https://…" else "Server URL https://…",
-            p.getString("track_server_url", "") ?: "")
+        val urlF = field(if (ar) "رابط السيرفر (الافتراضي حق أنور — غيّره يدويًا لو عايز)" else "Server URL (Anwr default - change manually if you want)",
+            CarTracker.serverUrl(this))
         col.addView(phoneF); col.addView(codeF); col.addView(urlF)
         lateinit var dlg: AlertDialog
         fun btn(label: String, action: () -> Unit) {
@@ -1224,7 +1224,7 @@ Each user enters their own phone number and a pairing code here, and the same co
                 runOnUiThread {
                     toast(when {
                         ok -> if (ar) "✅ الإرسال شغال (اترسلت $sent نقطة)" else "✅ Sending works ($sent points sent)"
-                        urlF.text.isBlank() -> if (ar) "حط رابط السيرفر أول" else "Enter the server URL first"
+                        urlF.text.isBlank() -> if (ar) "رابط السيرفر فاضي" else "Server URL is empty"
                         !CarTracker.hasInternet(this) -> if (ar) "ما في نت هسي — النقاط محفوظة" else "No internet now — points stored"
                         else -> if (ar) "❌ السيرفر ما رد — راجع الرابط والرمز" else "❌ Server did not respond — check URL/code"
                     })
@@ -1259,7 +1259,7 @@ Each user enters their own phone number and a pairing code here, and the same co
 ٢. لا حسابات ولا تسجيل: التطبيق لا يطلب اسمك أو بريدك أو رقمك.
 ٣. لا تتبّع ولا إعلانات: لا أدوات تحليلات ولا إعلانات ولا بيع بيانات.
 ٤. المشاركة باختيارك فقط: تقرير «حلّل بالذكاء الاصطناعي» لا يُرسل إلا عندما تضغط الزر وتختار بنفسك أين تبعته.
-٥. إذن البلوتوث للاتصال بقطعة ELM327، وإذن الموقع لتسجيل مسار رحلاتك GPS على جهازك. تتبع العربية اختياري وموقوف افتراضيًا: لو فعّلته وحطيت رابط سيرفرك ورمز الربط، موقعك بيترسل لسيرفرك بس عشان تشوفه في تلفونك؛ بدون تفعيل ما بيترسل أي موقع.
+٥. إذن البلوتوث للاتصال بقطعة ELM327، وإذن الموقع لتسجيل مسار رحلاتك GPS على جهازك. تتبع العربية اختياري وموقوف افتراضيًا: لو فعّلته وحطيت رمز الربط، موقعك بيترسل للسيرفر الافتراضي حق أنور (أو رابط تغيّره يدويًا) عشان تشوفه في تلفونك؛ بدون تفعيل ما بيترسل أي موقع.
 ٦. إحصاءات صفحة الإدارة (مرات الفتح/التحليل/الرحلات ونتائج الاستبيان) محلية على جهازك فقط. إحصاءات كل المستخدمين تحتاج سيرفرًا لاحقًا ولن تُفعَّل إلا بموافقتك الصريحة.
 ٧. المشغل الصوتي: يقرأ ملفاتك الصوتية من جهازك بإذنك ويشغّلها محليًا، لا يرفعها ولا يشاركها.
 ٨. مزامنة Google Sheet (اختيارية): لو حطيت رابط المزامنة في الإدارة، تُرسل تقارير رحلاتك وتفويلاتك لذلك الرابط فقط تلقائيًا عند وجود نت. بدون رابط لا يُرسل شيء.
@@ -1274,7 +1274,7 @@ Ben Prado Privacy Policy
 2. No accounts: the app never asks for your name, email or number.
 3. No tracking or ads: no analytics, no advertising, no data selling.
 4. Sharing only by your choice: the AI-analysis report is sent only when you tap the button and choose where to send it.
-5. Bluetooth connects to the ELM327 adapter; location records your trip GPS track on your device. Car tracking is optional and off by default: if you enable it and enter your server URL and pairing code, your location is sent only to your server so you can see it on your phone; without enabling it, no location is sent.
+5. Bluetooth connects to the ELM327 adapter; location records your trip GPS track on your device. Car tracking is optional and off by default: if you enable it and enter a pairing code, your location is sent to the default Anwr server (or a URL you change manually) so you can see it on your phone; without enabling it, no location is sent.
 6. Admin-page statistics (opens/analyses/trips and survey answers) are local to your device. Statistics across all users would require a server later and will only be enabled with your explicit consent.
 7. Audio player: reads your audio files on your device with your permission and plays them locally; nothing is uploaded or shared.
 8. Google Sheet sync (optional): if you set a sync URL in Admin, trip/fuel reports are sent only to that URL automatically when online. Without a URL, nothing is sent.

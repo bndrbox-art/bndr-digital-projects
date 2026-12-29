@@ -23,6 +23,10 @@ import java.util.concurrent.Executors
  * حدود صريحة: الشاشة طافية أو بدون نت أو البطارية مفصولة = ما في موقع جديد.
  */
 object CarTracker {
+    /** سيرفر أنور الافتراضي — automatic بدون إدخال يدوي، ويتغير من الإعدادات. */
+    const val DEFAULT_SERVER_URL = "https://anwr.site/ben-prado/tracker"
+    fun serverUrl(ctx: Context): String =
+        (prefs(ctx).getString("track_server_url", "") ?: "").trim().ifEmpty { DEFAULT_SERVER_URL }
     private val io = Executors.newSingleThreadExecutor { r ->
         Thread(r, "benprado-tracker").apply { isDaemon = true }
     }
@@ -99,7 +103,7 @@ object CarTracker {
     /** يرسل النقاط المعلقة؛ لو ما في نت أو سيرفر، بتفضل محفوظة لحدي ما يرجع النت. */
     fun uploadPending(ctx: Context): Int {
         if (uploading) return 0
-        val url = (prefs(ctx).getString("track_server_url", "") ?: "").trim()
+        val url = serverUrl(ctx)
         if (url.isEmpty() || !hasInternet(ctx)) return 0
         uploading = true
         try {
@@ -129,7 +133,7 @@ object CarTracker {
     }
 
     fun sendAlert(ctx: Context, type: String, point: JSONObject?): Boolean {
-        val url = (prefs(ctx).getString("track_server_url", "") ?: "").trim()
+        val url = serverUrl(ctx)
         if (url.isEmpty() || !hasInternet(ctx)) return false
         val payload = basePayload(ctx).put("alert", type).put("time", System.currentTimeMillis())
         if (point != null) payload.put("point", point)
