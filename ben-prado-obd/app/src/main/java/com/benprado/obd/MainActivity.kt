@@ -86,13 +86,23 @@ class MainActivity : Activity() {
     private var lastKml: Double? = null
     private var fuelLowCache: Pair<Boolean, String>? = null
     private var fuelLowCacheAt = 0L
-    private var musicAutoStarted = false
+    private var musicAutoStarted: Boolean
+        get() = sharedMusicAutoStarted
+        set(v) { sharedMusicAutoStarted = v }
+    companion object {
+        // v43: مشغل واحد مشترك — لو الشاشة فتحت نسختين (Home + أيقونة)
+        // القرآن ما يشتغل مرتين فوق بعض.
+        @Volatile var sharedPlayer: MediaPlayer? = null
+        @Volatile var sharedMusicAutoStarted = false
+    }
     private val ackedWarnings = mutableSetOf<String>()
     // مشغل الموسيقى المحلي
     private data class Track(val uri: Uri, val title: String, val artist: String)
     private var tracks: List<Track> = emptyList()
     private var trackIdx = -1
-    private var player: MediaPlayer? = null
+    private var player: MediaPlayer?
+        get() = sharedPlayer
+        set(v) { sharedPlayer = v }
     private val musicSaveHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val musicSaveTick = object : Runnable {
         override fun run() {
@@ -186,10 +196,6 @@ class MainActivity : Activity() {
         dashboard.dayMode = day
         prefs().edit().putBoolean("day_mode", day).apply()
         updateDayFlagBtns()
-        Toast.makeText(this,
-            if (S.arabic) (if (day) "☀ وضع نهاري — سويتش النور" else "🌙 وضع ليلي — سويتش النور")
-            else (if (day) "☀ Day mode — light switch" else "🌙 Night mode — light switch"),
-            Toast.LENGTH_SHORT).show()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -236,7 +242,6 @@ class MainActivity : Activity() {
             // v42: برادو بن واجهة رئيسية (Home) بنفس واجهته الحالية بدون أي
             // تغيير فيها. مرة واحدة بس بعد التثبيت يطلب دور الـHome من
             // النظام، ولو رفض/ما نفع ما بيكرر ولا بيزعج.
-            window.decorView.postDelayed({ runCatching { requestHomeRoleOnce() } }, 1200)
             // تحديث سعر 91 رسميًا عند وجود نت (صامت، لا يعطّل ولا يغيّر اليدوي)
             FuelPriceUpdater.maybeUpdate(this) { price ->
                 runOnUiThread {
@@ -259,44 +264,6 @@ class MainActivity : Activity() {
             }
             setContentView(tv)
         }
-    }
-
-    // ===== v42: HOME launcher بس — الواجهة الحالية زي ما هي =====
-    private fun isDefaultHome(): Boolean = runCatching {
-        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-        packageManager.resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY)
-            ?.activityInfo?.packageName == packageName
-    }.getOrDefault(false)
-
-    private fun requestHomeRoleOnce() {
-        val prefs = getSharedPreferences("benprado", MODE_PRIVATE)
-        if (isDefaultHome() || prefs.getBoolean("home_role_asked_v42", false)) return
-        prefs.edit().putBoolean("home_role_asked_v42", true).apply()
-        // Android 10+: طلب دور الواجهة الرئيسية مباشرة من النظام
-        if (Build.VERSION.SDK_INT >= 29) {
-            val roleManager = getSystemService(android.app.role.RoleManager::class.java)
-            if (roleManager != null &&
-                roleManager.isRoleAvailable(android.app.role.RoleManager.ROLE_HOME) &&
-                !roleManager.isRoleHeld(android.app.role.RoleManager.ROLE_HOME)) {
-                if (runCatching {
-                        @Suppress("DEPRECATION")
-                        startActivityForResult(
-                            roleManager.createRequestRoleIntent(
-                                android.app.role.RoleManager.ROLE_HOME), 4201)
-                        true
-                    }.getOrDefault(false)) return
-            }
-        }
-        // شاشات ما فيها دور Home: إعدادات الواجهة الرئيسية، ولو ما في
-        // بيضغط زر Home في الشاشة ويختار «برادو بن» + «دائمًا».
-        runCatching { startActivity(Intent(Settings.ACTION_HOME_SETTINGS)) }
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        // لو برادو بن هو الواجهة الرئيسية، الرجوع يفضل في العدادات
-        if (isDefaultHome()) return
-        @Suppress("DEPRECATION") super.onBackPressed()
     }
 
     private lateinit var contentCol: LinearLayout
@@ -1670,7 +1637,9 @@ Note: these are your device's statistics only. Statistics across all users requi
         runCatching { locationManager?.removeUpdates(gpsListener) }
         saveMusicPosition()
         musicSaveHandler.removeCallbacks(musicSaveTick)
-        runCatching { player?.release() }
+        // المشغل مشترك: ما نقتله إلا لو التطبيق بيقفل فعلًا، عشان نسخة
+        // مكررة اتقفلت ما تقطع القرآن الشغال من النسخة الباقية.
+        if (isFinishing) runCatching { player?.release(); player = null }
         runCatching {
             netCallback?.let { cb ->
                 (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
