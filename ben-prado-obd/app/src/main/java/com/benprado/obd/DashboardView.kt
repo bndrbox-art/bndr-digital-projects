@@ -517,12 +517,12 @@ class DashboardView(context: Context) : View(context) {
     private fun drawTiles(c: Canvas, x: Float, y: Float, w: Float, h: Float) {
         val throttleTxt = if (state.throttle >= 0) "${"%.0f".format(state.throttle)}%" else "--"
         val tiles = tilesData.ifEmpty { listOf(
-            Triple(S.coolant, FuelCalc.tempDisplay(state.coolant), if (state.coolant >= 98) 0xFFFF5252.toInt() else 0),
+            Triple("CT | BV", "${FuelCalc.tempDisplay(state.coolant)} | ${state.voltage.ifBlank { "--" }}", if (state.coolant >= 98) 0xFFFF5252.toInt() else 0),
             Triple(S.maf, "%.1f ".format(state.maf) + if (S.arabic) "غ/ث" else "g/s", 0),
-            Triple(S.stft, "%.1f%%".format(state.stft), if (abs(state.stft) > 10) 0xFFFF5252.toInt() else 0),
-            Triple(S.ltft, "%.1f%%".format(state.ltft), if (abs(state.ltft) > 10) 0xFFFF5252.toInt() else 0),
+            Triple("km/L | L/100km", "-- | --", 0),
+            Triple("LTFT | STFT", "%.1f%% | %.1f%%".format(state.ltft, state.stft), if (abs(state.ltft) > 10 || abs(state.stft) > 10) 0xFFFF5252.toInt() else 0),
             Triple(S.throttle, throttleTxt, if (state.throttle >= 70) 0xFFFF5252.toInt() else 0),
-            Triple(S.battery, state.voltage, 0)
+            Triple("L/100km", "--", 0)
         ) }
         tileRects.clear()
         val cols = 3; val gap = 10f
@@ -534,6 +534,30 @@ class DashboardView(context: Context) : View(context) {
             tileRects.add(rect)
             // البطاقة عادية ثابتة زي أخواتها — الرقم بس بيتلون (استهلاك برتقالي/أخضر)
             val cxTile = tx + tw / 2f
+            // بطاقة مقسومة النص (CT|BV، LTFT|STFT، km/L|L/100km)
+            val labelParts = label.split(" | ")
+            val valueParts = value.split(" | ")
+            if (labelParts.size == 2 && valueParts.size == 2) {
+                stroke.color = if (dayMode) 0x33000000 else 0x33FFFFFF
+                stroke.strokeWidth = 2f
+                c.drawLine(cxTile, ty + th * 0.14f, cxTile, ty + th * 0.86f, stroke)
+                for (side in 0..1) {
+                    val cxSide = tx + tw * (0.25f + side * 0.5f)
+                    text.typeface = Typeface.DEFAULT
+                    text.color = muted
+                    text.textSize = min(40f, th * 0.28f)
+                    while (text.measureText(labelParts[side]) > tw / 2f - 14f && text.textSize > 11f) text.textSize -= 1f
+                    val lm = text.fontMetrics
+                    c.drawText(labelParts[side], cxSide, ty + th * 0.30f - (lm.ascent + lm.descent) / 2f, text)
+                    text.typeface = tfBold
+                    text.color = if (color != 0) color else ivory
+                    text.textSize = min(72f, th * 0.48f)
+                    while (text.measureText(valueParts[side]) > tw / 2f - 12f && text.textSize > 13f) text.textSize -= 1f
+                    val vm = text.fontMetrics
+                    c.drawText(valueParts[side], cxSide, ty + th * 0.72f - (vm.ascent + vm.descent) / 2f, text)
+                }
+                return@forEachIndexed
+            }
             // العنوان: يُصغَّر حتى يدخل عرض البلاطة، ومتمركز عموديًا بمقاييس الخط
             text.typeface = Typeface.DEFAULT
             text.color = muted

@@ -225,24 +225,55 @@ object PrayerAlert {
         runCatching { am.cancel(pendingIntent(ctx, "", 0)) }
     }
 
-    /** جدولة تنبيه قبل الأذان الجاي بخمس دقائق. */
+    /**
+     * جدولة تنبيه قبل الأذان الجاي بخمس دقائق.
+     * v39 إصلاح المغرب: (١) لو التطبيق اتفتح جوه الخمس دقائق ذاتها
+     * التنبيه بيطلع طوالي مرة واحدة بدل ما يتخطى للصلاة البعدها؛
+     * (٢) المنبه من نوع منبه الساعة (setAlarmClock) عشان ما يتأجل
+     * بقيود المنبهات الدقيقة/توفير الطاقة في الشاشة الصينية؛
+     * (٣) الجدولة بتتجدد مع كل فتح/رجوع للتطبيق (onResume).
+     */
     fun schedule(ctx: Context) {
         if (!enabled(ctx)) { cancel(ctx); return }
         val am = ctx.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val now = System.currentTimeMillis()
         var (name, at) = nextPrayer(ctx, now)
-        var alertAt = at - 5 * 60_000L
-        if (alertAt <= now) { // جوه الخمس دقائق: التنبيه للصلاة البعدها
+        if (at - now in 1..(5 * 60_000L)) {
+            // جوه نافذة الخمس دقائق: نبّه هسي مرة واحدة، وبعدين جدوِل البعدها
+            if (prefs(ctx).getLong("prayer_last_alert_at", 0) != at) {
+                prefs(ctx).edit().putLong("prayer_last_alert_at", at).apply()
+                notify(ctx, name, at)
+                playSound(ctx)
+            }
             val n = nextPrayer(ctx, at + 60_000L); name = n.first; at = n.second
-            alertAt = at - 5 * 60_000L
         }
+        val alertAt = at - 5 * 60_000L
+        prefs(ctx).edit().putLong("prayer_next_alert_at", alertAt)
+            .putString("prayer_next_alert_name", name).apply()
         val pi = pendingIntent(ctx, name, at)
+        val show = PendingIntent.getActivity(ctx, REQ + 2,
+            Intent(ctx, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         runCatching {
-            val exact = Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()
-            if (exact) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, alertAt, pi)
-            else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, alertAt, pi)
+            am.setAlarmClock(AlarmManager.AlarmClockInfo(alertAt, show), pi)
         }.onFailure {
-            runCatching { am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, alertAt, pi) }
+            runCatching {
+                val exact = Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()
+                if (exact) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, alertAt, pi)
+                else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, alertAt, pi)
+            }.onFailure {
+                runCatching { am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, alertAt, pi) }
+            }
+        }
+    }
+
+    /** وقت التنبيه الجاي المحفوظ عند آخر جدولة (للعرض في الإعدادات). */
+    fun nextAlertAt(ctx: Context) = prefs(ctx).getLong("prayer_next_alert_at", 0)
+
+    private fun playTone(ctx: Context) {
+        runCatching {
+            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            RingtoneManager.getRingtone(ctx, uri)?.play()
         }
     }
 
@@ -276,13 +307,7 @@ object PrayerAlert {
     fun playSound(ctx: Context, done: () -> Unit = {}) {
         when (sound(ctx)) {
             "silent" -> done()
-            "tone" -> {
-                runCatching {
-                    val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                    RingtoneManager.getRingtone(ctx, uri)?.play()
-                }
-                done()
-            }
+            "tone" -> { playTone(ctx); done() }
             else -> speakAllahuAkbar(ctx, done)
         }
     }
@@ -299,16 +324,15 @@ object PrayerAlert {
         Handler(Looper.getMainLooper()).postDelayed({ finish(tts) }, 20000)
         tts = TextToSpeech(ctx.applicationContext) { status ->
             val t = tts
-            if (status != TextToSpeech.SUCCESS || t == null) { finish(t); return@TextToSpeech }
+            if (status != TextToSpeech.SUCCESS || t == null) {
+                // ما في محرك نطق في الشاشة: نغمة بدل صمت (ده كان بيخلي
+                // تنبيه المغرب يعدي بدون أي صوت)
+                finish(t); playTone(ctx); return@TextToSpeech
+            }
             val ar = Locale("ar")
             if (t.isLanguageAvailable(ar) < TextToSpeech.LANG_AVAILABLE) {
                 // ما في صوت عربي: نغمة بدل صوت مشوّه/صامت
-                finish(t)
-                runCatching {
-                    val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                    RingtoneManager.getRingtone(ctx, uri)?.play()
-                }
-                return@TextToSpeech
+                finish(t); playTone(ctx); return@TextToSpeech
             }
             t.language = ar
             t.setSpeechRate(0.85f)
@@ -320,7 +344,7 @@ object PrayerAlert {
                 }
             })
             val r = t.speak("الله أكبر", TextToSpeech.QUEUE_FLUSH, null, "prayer_alert")
-            if (r == TextToSpeech.ERROR) finish(t)
+            if (r == TextToSpeech.ERROR) { finish(t); playTone(ctx) }
             else Handler(Looper.getMainLooper()).postDelayed({ finish(t) }, 15000)
         }
     }
@@ -330,7 +354,13 @@ class PrayerReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (!PrayerAlert.enabled(context)) return
         val name = intent.getStringExtra("prayer_name") ?: ""
-        PrayerAlert.notify(context, name, intent.getLongExtra("prayer_at", 0))
+        val at = intent.getLongExtra("prayer_at", 0)
+        val prefs = context.getSharedPreferences("benprado", Context.MODE_PRIVATE)
+        if (at > 0 && prefs.getLong("prayer_last_alert_at", 0) == at) {
+            PrayerAlert.schedule(context); return // اتنبّه خلاص، ما نكرر
+        }
+        if (at > 0) prefs.edit().putLong("prayer_last_alert_at", at).apply()
+        PrayerAlert.notify(context, name, at)
         val pending = goAsync()
         PrayerAlert.playSound(context) {
             PrayerAlert.schedule(context) // تنبيه الصلاة البعدها

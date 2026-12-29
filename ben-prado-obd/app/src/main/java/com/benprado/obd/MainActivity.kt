@@ -11,6 +11,9 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import android.database.ContentObserver
+import android.provider.Settings
 import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
@@ -100,6 +103,107 @@ class MainActivity : Activity() {
     private var netCallback: ConnectivityManager.NetworkCallback? = null
     private var engineWasRunning = false
     private var engineOffSince = 0L
+    // v37: حساب الملخص (قراية ملفات رحلات/تفويلات) في خيط خلفي، والواجهة
+    // تستلم النتيجة جاهزة — ما في شغل قرص على خيط الزر أبدًا.
+    private val summaryExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "benprado-summary").apply { isDaemon = true }
+    }
+    @Volatile private var summaryRunning = false
+    @Volatile private var summaryQueued = false
+    // أساس المسافة الحية: قيم آخر حساب كامل، والفرق الحي يزاد عليها كل ثانية
+    private var summaryKeys: List<String> = emptyList()
+    private var summaryBaseCumKm = -1.0
+    private var summaryBaseValues = mapOf<String, Double>()
+    private val uiTickHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val uiTick = object : Runnable {
+        override fun run() {
+            // نبضة مستقلة عن نشر القرايات: لو البلوتوث فصل وما عاد في نشر،
+            // قفل السويتش يتعرف والمسافة الحية تتحدث برضو.
+            runCatching { checkEngineOff(ObdHub.state) }
+            runCatching { updateLiveSummary() }
+            uiTickHandler.postDelayed(this, 1000)
+        }
+    }
+
+    // ===== v39 تجربة سويتش النور: النهاري/الليلي مع خفت إضاءة الشاشة =====
+    // الشاشة بتخفت لما سويتش النور يفتح (أول قلبة). بنراقب قيمة إضاءة
+    // الشاشة في إعدادات النظام بمراقب أحداث بس — ما في فحص متكرر ولا
+    // محاولات تتقل المعالج. نزول كبير = ليلي، طلوع كبير = نهاري.
+    // ولو الشاشة بتبدل وضع ليلي نظامي (uiMode) بنسمعه برضو. دي تجربة:
+    // كل تغيير بيتسجل في التقرير، ولو ما بدّل براه بندر بيقول ونمشي
+    // لبديل الأذان بعد التجربة (ما اتعمل هسي).
+    private var lastScreenBrightness = -1
+    private var lastUiNight = -1
+    private var brightnessObserver: ContentObserver? = null
+    private val brightnessCheck = Runnable { checkBrightnessFlip() }
+
+    private fun screenBrightness(): Int = runCatching {
+        Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+    }.getOrDefault(-1)
+
+    private fun startLightSwitchTrial() {
+        lastScreenBrightness = screenBrightness()
+        lastUiNight = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val obs = object : ContentObserver(uiTickHandler) {
+            override fun onChange(selfChange: Boolean) {
+                // تجميع أي دفعة تغييرات في فحص واحد بعد 350ms
+                uiTickHandler.removeCallbacks(brightnessCheck)
+                uiTickHandler.postDelayed(brightnessCheck, 350)
+            }
+        }
+        brightnessObserver = obs
+        runCatching {
+            contentResolver.registerContentObserver(
+                Settings.System.getUriFor(Settings.System.SCREEN_BRIGHTNESS), false, obs)
+            contentResolver.registerContentObserver(
+                Settings.System.getUriFor(Settings.System.SCREEN_BRIGHTNESS_MODE), false, obs)
+        }
+        ConnDiag.event("light_switch_trial_start",
+            "brightness=$lastScreenBrightness uiNight=$lastUiNight dayMode=${dashboard.dayMode}")
+    }
+
+    private fun checkBrightnessFlip() {
+        val nowB = screenBrightness()
+        if (nowB < 0) return
+        val prev = lastScreenBrightness
+        lastScreenBrightness = nowB
+        if (prev < 0 || nowB == prev) return
+        val delta = nowB - prev
+        when {
+            delta <= -25 || (prev >= 40 && nowB <= prev * 0.7) ->
+                applyLightSwitchMode(false, "brightness $prev->$nowB")
+            delta >= 25 || (prev > 0 && delta >= 15 && nowB >= prev * 1.43) ->
+                applyLightSwitchMode(true, "brightness $prev->$nowB")
+            else -> ConnDiag.event("light_switch_brightness_small",
+                "$prev->$nowB delta=$delta below threshold, no flip (trial data)")
+        }
+    }
+
+    private fun applyLightSwitchMode(day: Boolean, source: String) {
+        ConnDiag.event("light_switch_flip",
+            "$source -> ${if (day) "DAY" else "NIGHT"} (was dayMode=${dashboard.dayMode})")
+        if (dashboard.dayMode == day) return
+        dashboard.dayMode = day
+        prefs().edit().putBoolean("day_mode", day).apply()
+        updateDayFlagBtns()
+        Toast.makeText(this,
+            if (S.arabic) (if (day) "☀ وضع نهاري — سويتش النور" else "🌙 وضع ليلي — سويتش النور")
+            else (if (day) "☀ Day mode — light switch" else "🌙 Night mode — light switch"),
+            Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val night = newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        if (night == lastUiNight) return
+        val first = lastUiNight < 0
+        lastUiNight = night
+        if (first) return
+        when (night) {
+            Configuration.UI_MODE_NIGHT_YES -> applyLightSwitchMode(false, "uiMode night=yes")
+            Configuration.UI_MODE_NIGHT_NO -> applyLightSwitchMode(true, "uiMode night=no")
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -128,6 +232,7 @@ class MainActivity : Activity() {
             dashboard.mode = if (prefs.getBoolean("sport", false)) DriveMode.SPORT else DriveMode.NORMAL
             dashboard.dayMode = prefs.getBoolean("day_mode", false)
             updateSportBtn(); refreshSummary(); autoPlayMusic(); runCatching { PrayerAlert.schedule(this) }
+            runCatching { startLightSwitchTrial() }
             // تحديث سعر 91 رسميًا عند وجود نت (صامت، لا يعطّل ولا يغيّر اليدوي)
             FuelPriceUpdater.maybeUpdate(this) { price ->
                 runOnUiThread {
@@ -254,7 +359,9 @@ class MainActivity : Activity() {
         ObdHub.listener = { s ->
             val now = System.currentTimeMillis()
             val uiInterval = if (s.connected && (s.speed > 0 || s.rpm > 400)) 90L else 150L
-            if (now - lastUiAt >= uiInterval || !uiPending) {
+            // v37: تحديث واحد معلّق بس. الشرط القديم كان بيكدّس مهام واجهة
+            // كل ما مرّت 90ms والخيط مشغول، فالطابور يكبر والشاشة تعلّق.
+            if (!uiPending) {
             uiPending = true
             val delay = maxOf(0L, uiInterval - (now - lastUiAt))
             android.os.Handler(mainLooper).postDelayed({
@@ -280,7 +387,7 @@ class MainActivity : Activity() {
                     if (System.currentTimeMillis() - lastSummaryAt >= 300_000) {
                         lastSummaryAt = System.currentTimeMillis(); refreshSummary()
                     }
-                    checkEngineOff(cur)
+                    // checkEngineOff والمسافة الحية في نبضة الثانية المستقلة
                 }
             }, delay)
             }
@@ -289,6 +396,8 @@ class MainActivity : Activity() {
         ObdHub.connListener = { phase, _ -> runOnUiThread { runCatching { renderConnPopup() }; runCatching { if (::settingsBtn.isInitialized) updateGearBtn() }; if (phase == ConnPhase.ECU_CONNECTED) scheduleConnAutoHide() } }
         root.post { runCatching { requestNeededPermissions() } }
         root.postDelayed({ runCatching { startGps() }; runCatching { autoStartBluetooth() }; runCatching { registerAutoSheetSync() } }, 350)
+        uiTickHandler.removeCallbacks(uiTick)
+        uiTickHandler.postDelayed(uiTick, 1000)
     }
 
     /** اتجاه كامل حسب اللغة لكل نافذة: عربي RTL وإنجليزي LTR، كلام ورموز. */
@@ -440,7 +549,6 @@ class MainActivity : Activity() {
         val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
         locationManager = lm
         runCatching { lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 2f, gpsListener) }
-        runCatching { lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 2000L, 5f, gpsListener) }
     }
 
     /**
@@ -479,12 +587,20 @@ class MainActivity : Activity() {
      */
     private fun checkEngineOff(cur: PradoState) {
         // سكوت ECU بعد ما المحرك كان شغال = قفل سويتش، حتى لو آخر دورات
-        // معروضة قديمة فوق 400 (ما وصل رد طازج يصفّرها).
-        if (cur.rpm > 400 && cur.statusCode != StatusCode.WAITING_IGNITION) {
+        // معروضة قديمة فوق 400 (ما وصل رد طازج يصفّرها). v37: «شغال» بس
+        // والاتصال حي فعلًا — لو البلوتوث فصل والقراية قديمة، ده ما محرك
+        // شغال، وإلا قفل الرحلة ما بيحصل أبدًا والملخص يفضل صفر.
+        if (cur.connected && cur.rpm > 400) {
             engineWasRunning = true; engineOffSince = 0L; return
         }
         if (!engineWasRunning) return
-        if (cur.speed > 0 && cur.statusCode != StatusCode.WAITING_IGNITION) {
+        if (cur.connected && cur.speed > 0) {
+            engineOffSince = 0L; return
+        }
+        // بلوتوث فاصل والعربية لسه ماشية (GPS): ما نقفل الرحلة في النص
+        val lastGps = TripRecorder.current?.gpsPoints?.lastOrNull()
+        if (lastGps != null && System.currentTimeMillis() - lastGps.ts < 10_000 &&
+            lastGps.speedKmh > 5.0) {
             engineOffSince = 0L; return
         }
         val now = System.currentTimeMillis()
@@ -497,15 +613,31 @@ class MainActivity : Activity() {
         }
     }
 
-    /** ملخص آخر رحلة + مدى وقود + صرفية آخر تفويلة للشريط التحت. */
+    /** ملخص آخر رحلة + مدى وقود + صرفية آخر تفويلة للشريط التحت.
+     *  v37: الحساب كله في خيط خلفي (قراية ملفات الرحلات والتفويلات كانت
+     *  على خيط الواجهة وتجمّد الشاشة عند قفل السويتش)، والنتيجة بس
+     *  بتتطبق على الواجهة. طلبات متكررة تتجمع في حساب واحد تالي. */
     private fun refreshSummary() {
         if (!::dashboard.isInitialized) return
+        if (summaryRunning) { summaryQueued = true; return }
+        summaryRunning = true
+        summaryExecutor.execute {
+            try { computeSummary() } catch (_: Throwable) { }
+            summaryRunning = false
+            if (summaryQueued) { summaryQueued = false; refreshSummary() }
+        }
+    }
+
+    private fun computeSummary() {
         val ar = S.arabic
-        val last = TripRecorder.listTrips().firstOrNull() ?: TripRecorder.current
-        dashboard.summaryTitle = if (ar) "آخر رحلة" else "Last trip"
+        // أثناء المشي «آخر رحلة» هي الرحلة الحالية الحية، ما المحفوظة القديمة
+        val curTrip = TripRecorder.current
+        val last = curTrip?.takeIf { it.primaryKm > 0.01 || it.maxRpm > 400 }
+            ?: TripRecorder.listTrips().firstOrNull() ?: curTrip
+        val title = if (ar) "آخر رحلة" else "Last trip"
         fun fin(v: Double) = if (v.isFinite() && v > 0) v else 0.0
-        dashboard.summaryLine = if (last == null) "--" else
-            "${"%.1f".format(fin(last.mergedDistanceKm))} ${if (ar) "كم" else "km"} • ${maxOf(0L, last.durationSec) / 60} ${if (ar) "د" else "min"}"
+        val line = if (last == null) "--" else
+            "${"%.1f".format(fin(last.primaryKm))} ${if (ar) "كم" else "km"} • ${maxOf(0L, last.durationSec) / 60} ${if (ar) "د" else "min"}"
         // Trip A/B والعداد الداخلي يزيدوا بالمسافة المدمجة بدون ازدواج:
         // كمبيوتر العربية والبلوتوث متصل، وGPS يكمل بس وقت الفصل.
         // يتحدث قبل حساب المدى عشان المدى ينقص في نفس التحديث مع كل كيلومتر.
@@ -519,8 +651,9 @@ class MainActivity : Activity() {
                 .putFloat("internal_odo_km", prefs().getFloat("internal_odo_km", 0f) + add)
                 .apply()
         }
-        lastCumKm = cum
-        prefs().edit().putFloat("last_merged_cum_km", cum.toFloat()).apply()
+        // تعريف المسافة بقى GPS: ما ننزّل الأساس أبدًا عشان ما نعيد عدّ قديم
+        lastCumKm = maxOf(lastCumKm, cum)
+        prefs().edit().putFloat("last_merged_cum_km", lastCumKm.toFloat()).apply()
         checkOdometerGap()
         ExtraData.internalOdoKm = prefs().getFloat("internal_odo_km", 0f).toDouble()
         ExtraData.untrackedKmTotal = prefs().getFloat("untracked_km_total", 0f).toDouble()
@@ -540,32 +673,64 @@ class MainActivity : Activity() {
             }
             if (km.isFinite() && km > 1 && b.liters.isFinite() && b.liters > 0) km / b.liters else null
         }.filterNotNull().filter { it.isFinite() && it > 0 }
-        val tripKml = TripRecorder.current?.takeIf { it.fuelLiters > 0.05 && it.mergedDistanceKm > 0.5 }
-            ?.let { it.mergedDistanceKm / it.fuelLiters }?.takeIf { it in 2.0..20.0 }
+        val tripKml = TripRecorder.current?.takeIf { it.fuelLiters > 0.05 && it.primaryKm > 0.5 }
+            ?.let { it.primaryKm / it.fuelLiters }?.takeIf { it in 2.0..20.0 }
         val avgKml = if (kmls.isNotEmpty()) kmls.average() else tripKml ?: lastKml ?: 7.0
         val lastFill = entries.lastOrNull()
         val rangeKm = if (lastFill != null &&
             lastFill.liters.isFinite() && lastFill.liters > 0 && avgKml.isFinite() && avgKml > 0) {
-            // كيلومترات منذ التفويلة: أكبر قراية موثوقة متاحة عشان ما يقل الخصم.
-            // Trip A يتصفر عند التفويلة ويزيد مع المشي، وفرق العداد التراكمي
-            // يغطي المشي الحصل والتطبيق مقفول (لو cumKm اتسجل فعليًا عند التفويلة).
+            // كيلومترات منذ التفويلة بالأولوية لا بالأكبر: الأكبر كان بيخصم
+            // Trip A قديم ما اتصفر عند التفويلة فيصفّر المدى ويعرض نقاطًا.
+            // فرق التراكمي أدق، بعده رحلات ما بعد التفويلة، وTrip A أخيرًا.
             val tripAKm = prefs().getFloat("trip_a_km", 0f).toDouble()
                 .takeIf { it.isFinite() && it >= 0 } ?: 0.0
             val cumDeltaKm = if (lastFill.cumKm > 0 && cum >= lastFill.cumKm)
-                cum - lastFill.cumKm else 0.0
+                cum - lastFill.cumKm else -1.0
             val tripsKm = TripRecorder.listTrips().filter { it.startMs >= lastFill.ts }
-                .sumOf { fin(it.mergedDistanceKm) } +
+                .sumOf { fin(it.primaryKm) } +
                 (TripRecorder.current?.takeIf { it.startMs >= lastFill.ts }
-                    ?.let { fin(it.mergedDistanceKm) } ?: 0.0)
-            val kmSinceFill = maxOf(tripAKm, cumDeltaKm, tripsKm)
-            (lastFill.liters * avgKml - kmSinceFill).coerceAtLeast(0.0)
+                    ?.let { fin(it.primaryKm) } ?: 0.0)
+            val kmSinceFill = when {
+                cumDeltaKm >= 0 -> cumDeltaKm
+                tripsKm > 0 -> tripsKm
+                else -> tripAKm
+            }
+            // الباقي باللتر: لترات التفويلة ناقص المستهلك التقديري من MAF
+            // في رحلات ما بعدها، أو المدى بالكيلومتر — الأكبر الموثوق منهما
+            // عشان ما يطلع صفر وهمي والتنك فيه بنزين.
+            val usedLiters = TripRecorder.listTrips().filter { it.startMs >= lastFill.ts }
+                .sumOf { fin(it.fuelLiters) } +
+                (TripRecorder.current?.takeIf { it.startMs >= lastFill.ts }
+                    ?.let { fin(it.fuelLiters) } ?: 0.0)
+            val byKm = lastFill.liters * avgKml - kmSinceFill
+            val byLiters = (lastFill.liters - usedLiters) * avgKml
+            maxOf(byKm, byLiters).coerceAtLeast(0.0)
         } else null
-        val levelRange = ExtraData.values["012F"]?.takeIf { it in 0.0..100.0 }
-            ?.let { it / 100.0 * 87.0 * avgKml }
-        val shownRange = rangeKm?.takeIf { it.isFinite() && it > 0 } ?: levelRange
-        dashboard.rangeLine = shownRange?.takeIf { it.isFinite() }
+        // مستوى البنزين 012F: الحي، وإلا آخر محفوظ (أسبوع) — ما يختفي
+        // المدى كل ما قفل التطبيق أو تأخر رد الحساس.
+        val liveLevel = ExtraData.values["012F"]?.takeIf { it in 0.0..100.0 }
+        if (liveLevel != null) prefs().edit()
+            .putFloat("fuel_level_pct", liveLevel.toFloat())
+            .putLong("fuel_level_at", System.currentTimeMillis()).apply()
+        val savedLevel = prefs().getFloat("fuel_level_pct", -1f).toDouble()
+            .takeIf { it in 0.0..100.0 &&
+                System.currentTimeMillis() - prefs().getLong("fuel_level_at", 0L) < 7L * 24 * 3600_000 }
+        // 62.5 لتر ثابتة بس أول استخدام/أول يومين تلاتة لو ما في تفويلة
+        // مسجلة (لمبة البنزين بتولع عند ~62-63 لتر مستهلكة وبندر بيشتغل
+        // من اللمبة). أول ما يفوّل، الحساب من التفويلة ذاتها وبس.
+        val levelRange = if (lastFill == null)
+            ((liveLevel ?: savedLevel)?.let { it / 100.0 * 62.5 * avgKml }
+                ?: (62.5 * avgKml)) else null
+        // المدى صفر محسوب يعرض 0 ما نقاط؛ والنقاط بس لو ما في أي مصدر
+        // (لا تفويلة مسجلة ولا مستوى بنزين ردّ أبدًا).
+        val shownRange = when {
+            rangeKm != null && rangeKm.isFinite() -> rangeKm
+            levelRange != null && levelRange.isFinite() -> levelRange
+            else -> null
+        }
+        val rangeLine = shownRange?.takeIf { it.isFinite() }
             ?.let { "~${"%.0f".format(it)} ${if (ar) "كم" else "km"}" } ?: "--"
-        dashboard.fillLine = if (kmls.isNotEmpty())
+        val fillLine = if (kmls.isNotEmpty())
             "${"%.1f".format(kmls.last())} ${if (ar) "كم/لتر" else "km/L"}" else "--"
         // شريط تحت حسب اختيار بندر، والاستهلاك ملون حسب الصرفية
         val st = ObdHub.state
@@ -579,9 +744,10 @@ class MainActivity : Activity() {
             kmlNow >= 7.0 -> 0xFF00E676.toInt()
             else -> 0xFFFF9800.toInt()
         }
-        dashboard.summaryData = homeSummary().map { key ->
+        val keys = homeSummary()
+        val data = keys.map { key ->
             when (key) {
-                "range" -> Triple(summaryLabel(key), dashboard.rangeLine, 0)
+                "range" -> Triple(summaryLabel(key), rangeLine, 0)
                 "lastFill" -> Triple(summaryLabel(key),
                     entries.lastOrNull()?.let { "%.0f ".format(it.amount) + if (ar) "ريال • %.0f لتر".format(it.liters) else "QAR • %.0f L".format(it.liters) } ?: "--", 0)
                 "kml" -> Triple(summaryLabel(key), kmlNow?.let { "%.1f".format(it) } ?: "--", kmlColor)
@@ -591,10 +757,71 @@ class MainActivity : Activity() {
                     "%.0f ".format(ExtraData.odometerKm ?: prefs().getFloat("internal_odo_km", 0f).toDouble()) + if (ar) "كم" else "km", 0)
                 "fillAmount" -> Triple(summaryLabel(key),
                     entries.lastOrNull()?.let { "%.0f ".format(it.amount) + if (ar) "ريال" else "QAR" } ?: "--", 0)
-                else -> Triple(summaryLabel("lastTrip"), dashboard.summaryLine, 0)
+                else -> Triple(summaryLabel("lastTrip"), line, 0)
             }
         }
-        updateDashboardData(st)
+        val baseValues = mapOf(
+            "range" to (shownRange ?: Double.NaN),
+            "tripA" to prefs().getFloat("trip_a_km", 0f).toDouble(),
+            "tripB" to prefs().getFloat("trip_b_km", 0f).toDouble(),
+            "odometer" to (ExtraData.odometerKm
+                ?: prefs().getFloat("internal_odo_km", 0f).toDouble()),
+            "liveTripKm" to (curTrip?.primaryKm ?: 0.0)
+        )
+        runOnUiThread {
+            dashboard.summaryTitle = title
+            dashboard.summaryLine = line
+            dashboard.rangeLine = rangeLine
+            dashboard.fillLine = fillLine
+            dashboard.summaryData = data
+            summaryKeys = keys
+            summaryBaseCumKm = cum
+            summaryBaseValues = baseValues
+            updateDashboardData(ObdHub.state)
+            updateLiveSummary()
+            dashboard.invalidate()
+        }
+    }
+
+    /**
+     * مسافة الرحلة الحية كل ثانية أثناء المشي (طلب بندر: زي زمان تتحدث
+     * أثناء الرحلة، ما صفر لحدي قفل السويتش): قراية ذاكرة بس، بدون ملفات.
+     * آخر رحلة = الرحلة الحالية، والمدى ينقص وTrip A/B والعداد يزيدوا
+     * بنفس فرق المسافة من آخر حساب كامل.
+     */
+    private fun updateLiveSummary() {
+        if (!::dashboard.isInitialized) return
+        val cur = TripRecorder.current ?: return
+        if (cur.primaryKm <= 0.001 && cur.maxRpm <= 400) return
+        val ar = S.arabic
+        val line = "${"%.1f".format(cur.primaryKm)} ${if (ar) "كم" else "km"} • " +
+            "${maxOf(0L, cur.durationSec) / 60} ${if (ar) "د" else "min"}"
+        dashboard.summaryTitle = if (ar) "آخر رحلة" else "Last trip"
+        dashboard.summaryLine = line
+        if (summaryKeys.isEmpty() || dashboard.summaryData.size != summaryKeys.size) {
+            dashboard.invalidate(); return
+        }
+        // الفرق الحي: مسافة الرحلة الحالية فوق ما كان محسوبًا وقت الأساس
+        val baseTripKm = summaryBaseValues["liveTripKm"] ?: cur.primaryKm
+        val delta = (cur.primaryKm - baseTripKm).coerceAtLeast(0.0)
+        dashboard.summaryData = dashboard.summaryData.mapIndexed { i, t ->
+            when (summaryKeys[i]) {
+                "lastTrip" -> Triple(t.first, line, t.third)
+                "range" -> {
+                    val base = summaryBaseValues["range"] ?: Double.NaN
+                    if (base.isFinite()) Triple(t.first,
+                        "~${"%.0f".format((base - delta).coerceAtLeast(0.0))} ${if (ar) "كم" else "km"}", t.third)
+                    else t
+                }
+                "tripA", "tripB", "odometer" -> {
+                    val base = summaryBaseValues[summaryKeys[i]] ?: Double.NaN
+                    if (base.isFinite()) Triple(t.first,
+                        "%.0f ".format(base + delta) + if (ar) "كم" else "km", t.third)
+                    else t
+                }
+                else -> t
+            }
+        }
         dashboard.invalidate()
     }
 
@@ -689,6 +916,9 @@ class MainActivity : Activity() {
     private var pendingSurvey = false
     override fun onResume() {
         super.onResume()
+        // تجديد جدولة تنبيه الأذان مع كل رجوع (الشاشة بتطفي/تشتغل مع
+        // السويتش والمنبهات ممكن تضيع؛ ولو جوه الخمس دقائق بينبّه طوالي)
+        runCatching { PrayerAlert.schedule(this) }
         if (pendingSurvey) { pendingSurvey = false; showSurvey() }
     }
 
@@ -701,14 +931,17 @@ class MainActivity : Activity() {
 
     // ---------- الشاشة الرئيسية القابلة للتخصيص + المشغل ----------
     private fun tileOptions(): List<String> =
-        listOf("coolant", "maf", "stft", "ltft", "throttle", "battery", "kml", "fuelLevel", "range", "tripA", "tripB", "odometer") +
+        // v37 بطاقات بندر المقسومة: CT|BV، LTFT|STFT، km/L|L/100km،
+        // وL/100km في محل البطارية (البطارية ما عادت بطاقة مستقلة).
+        listOf("coolant", "maf", "ltft", "throttle", "kml", "l100", "fuelLevel", "range", "tripA", "tripB", "odometer") +
             ExtraPids.all.map { it.code }
     private fun tileLabel(key: String): String {
         val ar = S.arabic
         return when (key) {
-            "coolant" -> S.coolant; "maf" -> S.maf; "stft" -> S.stft; "ltft" -> S.ltft
+            "coolant" -> "CT | BV"; "maf" -> S.maf; "stft" -> S.stft; "ltft" -> "LTFT | STFT"
             "throttle" -> S.throttle; "battery" -> S.battery
-            "kml" -> if (ar) "الاستهلاك كم/لتر" else "Consumption km/L"
+            "kml" -> "km/L | L/100km"
+            "l100" -> "L/100km"
             "range" -> if (ar) "مدى الوقود" else "Fuel range"
             "fuelLevel" -> if (ar) "البنزين" else "Fuel"
             "tripA" -> "Trip A"
@@ -717,15 +950,38 @@ class MainActivity : Activity() {
             else -> ExtraPids.byCode(key)?.label ?: key
         }
     }
+    /** L/100km شغالة في السلنسي: ماشية = لتر/100كم، واقفة والمحرك شغال =
+     *  لتر/ساعة بنفس البطاقة (L/100 عند سرعة صفر غير معرّفة رياضيًا). */
+    private fun l100Text(st: PradoState): String {
+        if (!st.connected || st.maf <= 0) return "--"
+        return if (st.speed >= 5) {
+            val raw = FuelCalc.kmPerLiter(st.maf, st.speed)?.takeIf { it in 1.0..30.0 }
+            if (raw != null) lastKml = if (lastKml == null) raw else lastKml!! * 0.7 + raw * 0.3
+            val kml = raw?.let { lastKml ?: it }
+            kml?.let { "%.1f".format(100.0 / it) } ?: "--"
+        } else if (st.rpm > 400) {
+            "%.1f L/h".format(FuelCalc.litersPerHour(st.maf))
+        } else "--"
+    }
+
     private fun tileValue(key: String, st: PradoState): Triple<String, String, Int> {
         val ar = S.arabic
         return when (key) {
-            "coolant" -> Triple(tileLabel(key), FuelCalc.tempDisplay(st.coolant), if (st.coolant >= 98) 0xFFFF5252.toInt() else 0)
+            // بطاقة مقسومة: حرارة المبرد CT | جهد البطارية BV
+            "coolant" -> Triple(tileLabel(key),
+                "${FuelCalc.tempDisplay(st.coolant)} | ${st.voltage.ifBlank { "--" }}",
+                if (st.coolant >= 98) 0xFFFF5252.toInt() else 0)
             "maf" -> Triple(tileLabel(key), "%.1f ".format(st.maf) + if (ar) "غ/ث" else "g/s", 0)
             "stft" -> Triple(tileLabel(key), "%.1f%%".format(st.stft), if (kotlin.math.abs(st.stft) > 10) 0xFFFF5252.toInt() else 0)
-            "ltft" -> Triple(tileLabel(key), "%.1f%%".format(st.ltft), if (kotlin.math.abs(st.ltft) > 10) 0xFFFF5252.toInt() else 0)
+            // بطاقة مقسومة: LTFT | STFT
+            "ltft" -> Triple(tileLabel(key),
+                "%.1f%% | %.1f%%".format(st.ltft, st.stft),
+                if (kotlin.math.abs(st.ltft) > 10 || kotlin.math.abs(st.stft) > 10) 0xFFFF5252.toInt() else 0)
             "throttle" -> Triple(tileLabel(key), if (st.throttle >= 0) "%.0f%%".format(st.throttle) else "--", if (st.throttle >= 70) 0xFFFF5252.toInt() else 0)
             "battery" -> Triple(tileLabel(key), st.voltage, 0)
+            // L/100km في محل البطارية
+            "l100" -> Triple(tileLabel(key), l100Text(st), 0)
+            // بطاقة استهلاك مقسومة: km/L | L/100km
             "kml" -> {
                 val raw = if (st.connected && st.speed >= 5)
                     FuelCalc.kmPerLiter(st.maf, st.speed)?.takeIf { it in 1.0..30.0 } else null
@@ -733,11 +989,11 @@ class MainActivity : Activity() {
                 val kml = raw?.let { lastKml ?: it }
                 val color = when {
                     kml == null -> 0xFF9AA7B4.toInt()
-                    kml >= 8.0 -> 0xFF00E676.toInt()
-                    kml >= 6.0 -> 0xFFFFD600.toInt()
+                    kml >= 7.0 -> 0xFF00E676.toInt()
                     else -> 0xFFFF9800.toInt()
                 }
-                Triple(tileLabel(key), kml?.let { "%.1f".format(it) } ?: "--", color)
+                Triple(tileLabel(key),
+                    "${kml?.let { "%.1f".format(it) } ?: "--"} | ${l100Text(st)}", color)
             }
             "fuelLevel" -> {
                 val lvl = ExtraData.values["012F"]
@@ -760,8 +1016,12 @@ class MainActivity : Activity() {
         }
     }
     private fun homeTiles(): List<String> =
+        // ترحيل v37: البطارية المستقلة -> L/100km في محلها، وSTFT المستقلة
+        // -> بطاقة LTFT المقسومة، بدون ما بندر يعيد التخصيص.
         (prefs().getString("home_tiles", null)?.split(",")?.filter { it.isNotBlank() }
-            ?: listOf("coolant", "maf", "kml", "ltft", "throttle", "battery")).take(6)
+            ?.map { when (it) { "battery" -> "l100"; "stft" -> "ltft"; else -> it } }
+            ?.distinct()
+            ?: listOf("coolant", "maf", "kml", "ltft", "throttle", "l100")).take(6)
     private fun updateDashboardData(st: PradoState) {
         dashboard.tilesData = homeTiles().map { tileValue(it, st) }
     }
@@ -1039,7 +1299,7 @@ $times
 
 الصلاة الجاية: $nextName ${fmt.format(java.util.Date(nextAt))}
 مواقيت سنة $yr كاملة محفوظة داخل التطبيق ($yrDays يوم، بدون تحديث يومي)
-التنبيه قبل الأذان بـ5 دقائق: ${if (on) "مفعّل ✓" else "موقوف"}
+التنبيه قبل الأذان بـ5 دقائق: ${if (on) "مفعّل ✓" else "موقوف"} (التنبيه الجاي ${fmt.format(java.util.Date(nextAt - 5 * 60_000L))})
 الصوت: $soundLabel
 
 المواقيت محسوبة على الجهاز بدون نت، وقد تختلف دقيقة أو دقيقتين عن جدول الأوقاف. صوت «الله أكبر» من نطق الجهاز العربي؛ ما في تسجيل أذان حرمي مضمّن لعدم وضوح ترخيص التسجيلات الجاهزة.
@@ -1052,7 +1312,7 @@ $times
 
 Next prayer: $nextName ${fmt.format(java.util.Date(nextAt))}
 Full year $yr saved in-app ($yrDays days, no daily update)
-Alert 5 minutes before adhan: ${if (on) "On ✓" else "Off"}
+Alert 5 minutes before adhan: ${if (on) "On ✓" else "Off"} (next alert ${fmt.format(java.util.Date(nextAt - 5 * 60_000L))})
 Sound: $soundLabel
 
 Times are calculated on-device, no internet, and may differ by a minute or two from the Awqaf table. The voice is the device Arabic TTS; no Haram adhan recording is bundled because ready recordings' licensing is unclear.
@@ -1363,6 +1623,8 @@ Note: these are your device's statistics only. Statistics across all users requi
     }
 
     override fun onDestroy() {
+        runCatching { brightnessObserver?.let { contentResolver.unregisterContentObserver(it) } }
+        uiTickHandler.removeCallbacks(brightnessCheck)
         runCatching { locationManager?.removeUpdates(gpsListener) }
         saveMusicPosition()
         musicSaveHandler.removeCallbacks(musicSaveTick)
@@ -2043,11 +2305,11 @@ gravity = Gravity.CENTER
             .put("price", e.price).put("liters", e.liters).put("cumKm", e.cumKm).put("kmSince", e.kmSince)) }
         prefs().edit().putString("fuel_log", arr.toString()).apply()
     }
-    /** كيلومترات تراكمية مدمجة بدون ازدواج (ECU متصل + GPS وقت الفصل). */
+    /** كيلومترات تراكمية أساسية GPS بس؛ ECU للمقارنة الشهرية فقط. */
     private fun cumulativeKm(): Double {
         val cur = TripRecorder.current
         return TripRecorder.listTrips().filter { it.id != cur?.id }
-            .sumOf { it.mergedDistanceKm } + (cur?.mergedDistanceKm ?: 0.0)
+            .sumOf { it.primaryKm } + (cur?.primaryKm ?: 0.0)
     }
 
     /** لمبة البنزين: تولع لو مستوى الوقود 012F منخفض، وإلا تقدير من الاستهلاك. */
@@ -2216,7 +2478,7 @@ gravity = Gravity.CENTER
     private fun latestTrip(): Trip? {
         val cur = TripRecorder.current
         val saved = TripRecorder.listTrips().firstOrNull { it.id != cur?.id }
-        val curReal = cur != null && (cur.maxRpm > 400 || cur.mergedDistanceKm > 0.1)
+        val curReal = cur != null && (cur.maxRpm > 400 || cur.primaryKm > 0.1)
         return if (curReal) cur else saved ?: cur
     }
 
@@ -2327,10 +2589,10 @@ gravity = Gravity.CENTER
     private fun tripCsv(trip: Trip): String {
         val sb = StringBuilder()
         sb.appendLine("# Ben Prado trip export")
-        sb.appendLine("# HOW TO READ: Displayed speed/RPM are ECU PID 010D/010C directly, never GPS. GPS is distance only during Bluetooth disconnect. ECU km counts only while Bluetooth connected and stops on disconnect. GPS km is independent and keeps counting during Bluetooth disconnect (app+GPS running). ECU<GPS after disconnect is EXPECTED, NOT a faulty car speedometer/odometer. Merged km = ECU while connected + GPS only while disconnected, no double counting; fuel range/Trip A decrease by merged km. GPS reliable outdoors, may weaken in tunnels/basements.")
-        sb.appendLine("# merged_km,${"%.2f".format(trip.mergedDistanceKm)},ecu_segment_km,${"%.2f".format(trip.ecuSegmentKm)},gps_segment_km,${"%.2f".format(trip.gpsSegmentKm)},bluetooth_disconnects,${trip.disconnects.size}")
+        sb.appendLine("# HOW TO READ: Displayed speed/RPM are ECU PID 010D/010C directly, never GPS. GPS distance is primary everywhere. ECU km counts only while Bluetooth connected and stops on disconnect. GPS km is independent and keeps counting during Bluetooth disconnect (app+GPS running). ECU<GPS after disconnect is EXPECTED, NOT a faulty car speedometer/odometer. Primary km = GPS; ECU km supporting comparison only; fuel range/Trip A/B/odometer move by GPS km. GPS reliable outdoors, may weaken in tunnels/basements.")
+        sb.appendLine("# primary_gps_km,${"%.2f".format(trip.primaryKm)},ecu_segment_km,${"%.2f".format(trip.ecuSegmentKm)},gps_segment_km,${"%.2f".format(trip.gpsSegmentKm)},bluetooth_disconnects,${trip.disconnects.size}")
         trip.disconnects.forEachIndexed { i, p ->
-            sb.appendLine("# disconnect_${i + 1},start_ms,${p.startMs},end_ms,${p.endMs},gps_km_during,${"%.2f".format(p.gpsKmDuring)}")
+            sb.appendLine("# disconnect_${i + 1},reason,${p.reason},label,${if (p.reason == "ecu_silent") "ECU silent (BLE connected, not Bluetooth disconnect)" else "Bluetooth disconnect"},start_ms,${p.startMs},end_ms,${p.endMs},gps_km_during,${"%.2f".format(p.gpsKmDuring)}")
         }
         sb.appendLine("# connection_diagnostics: full attempts/AT/ATSP order/ATDP/ATDPN/UUID/MTU/host in JSON/text report")
         sb.appendLine("# transport,${csvCell(ConnDiag.transportType)},host,${csvCell(ConnDiag.hostClassification)},device,${csvCell(ConnDiag.deviceName)},address,${ConnDiag.deviceAddress},mtu_actual,${ConnDiag.mtuActual},write_char,${ConnDiag.writeCharUuid},notify_char,${ConnDiag.notifyCharUuid},saved_protocol,${ConnDiag.savedProtocol},negotiated_via,${ConnDiag.negotiatedViaAtsp},atdp,${csvCell(ConnDiag.protocolAtDp)},atdpn,${csvCell(ConnDiag.protocolAtDpn)}")
@@ -2344,7 +2606,7 @@ gravity = Gravity.CENTER
 
     private fun tripJson(trip: Trip): String = org.json.JSONObject()
         .put("app", "Ben Prado").put("exportedAt", System.currentTimeMillis())
-        .put("displayedSpeedSource", "ECU PID 010D direct; GPS never drives the speedometer, GPS distance only while Bluetooth disconnected").put("howToReadDistances", "Displayed speed/RPM are ECU PID 010D/010C directly, never GPS. GPS is distance only during Bluetooth disconnect. ECU km counts only while Bluetooth connected and stops on disconnect. GPS km is independent and keeps counting during Bluetooth disconnect (app+GPS running). ECU<GPS after disconnect is EXPECTED and NOT a faulty car speedometer/odometer. Merged km = ECU while connected + GPS only while disconnected (no double counting, source per part in trip.distanceSegments); fuel range/Trip A decrease by merged km. GPS reliable outdoors, may weaken/drop in tunnels/basements/underground parking.")
+        .put("displayedSpeedSource", "ECU PID 010D direct; GPS never drives the speedometer; GPS distance is primary everywhere").put("howToReadDistances", "Displayed speed/RPM are ECU PID 010D/010C directly, never GPS. GPS distance is primary everywhere. ECU km counts only while Bluetooth connected and stops on disconnect. GPS km is independent and keeps counting during Bluetooth disconnect (app+GPS running). ECU<GPS after disconnect is EXPECTED and NOT a faulty car speedometer/odometer. Primary km = GPS shown everywhere; ECU km supporting comparison only; fuel range/Trip A/B/odometer move by GPS km. GPS reliable outdoors, may weaken/drop in tunnels/basements/underground parking.")
         .put("odometer", org.json.JSONObject()
             .put("ecuOdometerKm_01A6", ExtraData.odometerKm ?: org.json.JSONObject.NULL)
             .put("distanceSinceCodesClearedKm_0131", ExtraData.distSinceClearKm ?: org.json.JSONObject.NULL)
@@ -2406,9 +2668,9 @@ gravity = Gravity.CENTER
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
         val dur = "${trip.durationSec / 3600}h ${(trip.durationSec % 3600) / 60}m"
         return if (S.arabic)
-            "${fmt.format(Date(trip.startMs))} • $dur • ${"%.1f".format(trip.distanceKm)} كم • قصوى ${trip.maxSpeed} • تدوير ${trip.starts}"
+            "${fmt.format(Date(trip.startMs))} • $dur • ${"%.1f".format(trip.primaryKm)} كم • قصوى ${trip.maxSpeed} • تدوير ${trip.starts}"
         else
-            "${fmt.format(Date(trip.startMs))} • $dur • ${"%.1f".format(trip.distanceKm)} km • max ${trip.maxSpeed} • starts ${trip.starts}"
+            "${fmt.format(Date(trip.startMs))} • $dur • ${"%.1f".format(trip.primaryKm)} km • max ${trip.maxSpeed} • starts ${trip.starts}"
     }
 
     private fun showTrips() {
@@ -2513,7 +2775,7 @@ gravity = Gravity.CENTER
         val ar = S.arabic
         val summary = buildString {
             appendLine("Prado Ben trip ${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(trip.startMs))}")
-            appendLine("${trip.durationSec / 60}min ECU ${"%.1f".format(trip.distanceKm)}km GPS ${"%.1f".format(trip.gpsDistanceKm)}km")
+            appendLine("${trip.durationSec / 60}min GPS-primary ${"%.1f".format(trip.primaryKm)}km ECU-supporting ${"%.1f".format(trip.distanceKm)}km")
             if (userPhone().isNotEmpty()) appendLine("phone ${userPhone()}")
             appendLine("max ${trip.maxSpeed}km/h rpm ${trip.maxRpm} coolant ${trip.maxCoolant}C starts ${trip.starts}")
             appendLine("fuel ${"%.2f".format(trip.fuelLiters)}L DTC ${if (trip.dtcs.isEmpty()) "none" else trip.dtcs.joinToString()}")

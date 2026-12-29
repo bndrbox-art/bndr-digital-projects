@@ -56,7 +56,7 @@ class BenPradoCarScreen(carContext: androidx.car.app.CarContext) : Screen(carCon
         if (trip != null) {
             list.addItem(Row.Builder().setTitle(
                 (if (ar) "الرحلة: " else "Trip: ") +
-                    "${"%.1f".format(trip.distanceKm)} km • ${trip.durationSec / 60} min • " +
+                    "${"%.1f".format(trip.primaryKm)} km • ${trip.durationSec / 60} min • " +
                     (if (ar) "تدوير ${trip.starts}" else "starts ${trip.starts}")
             ).build())
         }

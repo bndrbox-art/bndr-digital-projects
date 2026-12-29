@@ -54,14 +54,20 @@ data class Trip(
     var gpsDistanceKm: Double = 0.0,
     var gpsMaxSpeed: Double = 0.0,
     val disconnects: MutableList<DisconnectPeriod> = mutableListOf(),
-    // مسافة مدمجة بدون ازدواج: ECU والبلوتوث متصل + GPS بس وقت الفصل
-    var mergedDistanceKm: Double = 0.0,
+    // v38: المسافة الأساسية الحقيقية الظاهرة في كل شي هي GPS.
+    // mergedDistanceKm يبقى اسم الحقل القديم للتوافق، وقيمته = GPS بس.
+    // مسافة كمبيوتر العربية (distanceKm) داعمة للمقارنة فقط، ما بتحرك
+    // آخر رحلة/Trip A/B/العداد الداخلي/مدى البنزين.
+    // @Volatile: الواجهة تقرأها حية كل ثانية أثناء المشي بدون قفل
+    @Volatile var mergedDistanceKm: Double = 0.0,
     var ecuSegmentKm: Double = 0.0,
     var gpsSegmentKm: Double = 0.0,
     val distanceSegments: MutableList<DistanceSegment> = mutableListOf()
 ) {
     val durationSec: Long get() = ((if (endMs > 0) endMs else System.currentTimeMillis()) - startMs) / 1000
-    val avgSpeed: Double get() = if (durationSec > 0) distanceKm / (durationSec / 3600.0) else 0.0
+    /** الأساسية: GPS. الاحتياط الوحيد رحلة قديمة/بدون أي نقطة GPS. */
+    val primaryKm: Double get() = if (gpsDistanceKm > 0) gpsDistanceKm else mergedDistanceKm
+    val avgSpeed: Double get() = if (durationSec > 0) primaryKm / (durationSec / 3600.0) else 0.0
 }
 
 /**
@@ -123,7 +129,7 @@ object TripRecorder {
             // مسافة بتكامل السرعة (متوسط السرعتين) — مصدر ECU والبلوتوث متصل
             val dKm = (st.speed + lastSpeed) / 2.0 * dtSec / 3600.0
             trip.distanceKm += dKm
-            addSegmentKm(trip, "ECU", dKm, now)
+            trip.ecuSegmentKm = trip.distanceKm // مقارنة بس، ما أساسية
             trip.fuelLiters += FuelCalc.litersPerHour(st.maf) * dtSec / 3600.0
             if (st.throttle >= 70.0) trip.heavyThrottleSec += dtSec.toLong().coerceAtLeast(0)
             if (st.rpm >= 3500) trip.highRpmSec += dtSec.toLong().coerceAtLeast(0)
@@ -232,9 +238,8 @@ object TripRecorder {
             // تجاهل قفزات GPS الوهمية
             if (dtH > 0 && d / dtH < 220.0 && d > 0.002) {
                 trip.gpsDistanceKm += d
-                // الدمج بدون ازدواج: GPS يكمل المسافة بس والبلوتوث فاصل؛
-                // والبلوتوث متصل المصدر هو كمبيوتر العربية وGPS للمقارنة فقط.
-                if (!ecuConnected) addSegmentKm(trip, "GPS", d, pt.ts)
+                // GPS هي الأساسية دائمًا، متصل البلوتوث أو فاصل.
+                addSegmentKm(trip, "GPS", d, pt.ts)
             }
         }
         trip.gpsPoints.add(pt)
@@ -255,17 +260,31 @@ object TripRecorder {
     }
     @Synchronized
     fun save(trip: Trip) {
-        // v33: كتابة القرص في خيط خلفي، ما تحجب القرايات ولا الواجهة
+        // v37: لقطة سريعة بس تحت القفل، وتحويل JSON وكتابة القرص في خيط
+        // خلفي. قبل كده toJson كله (عينات+نقاط GPS الرحلة كلها) كان بيتنفذ
+        // على خيط الواجهة عند قفل السويتش وتحت قفل TripRecorder، فيجمد
+        // الشاشة ويحجب GPS والقرايات لحدي ما يخلص.
         val file = fileFor(trip) ?: return
-        val text = runCatching { toJson(trip).toString() }.getOrNull() ?: return
-        saveExecutor.execute { runCatching { file.writeText(text) } }
+        val snap = trip.copy(
+            samples = ArrayList(trip.samples),
+            dtcs = HashSet(trip.dtcs),
+            gpsPoints = ArrayList(trip.gpsPoints),
+            disconnects = trip.disconnects.map { it.copy() }.toMutableList(),
+            distanceSegments = trip.distanceSegments.map { it.copy() }.toMutableList()
+        )
+        saveExecutor.execute {
+            runCatching { file.writeText(toJson(snap).toString()) }
+        }
     }
 
     // v33 خفيف: كاش للرحلات المقروءة — قبل كده كل تحديث ملخص (5 ثوانٍ)
     // كان يقرأ ويحلل كل ملفات الرحلات JSON من القرص على خيط الواجهة،
     // وده بيجمد الزر. هسي إعادة قراية بس لو ملف اتغير حجمه/زمنه.
     private val tripCache = HashMap<String, Triple<Long, Long, Trip>>()
-    @Synchronized
+    private val cacheLock = Object()
+    // v37: بدون قفل TripRecorder العام. قبل كده قراية وتحليل ملفات الرحلات
+    // كانت تحت نفس قفل onSample/onGps، فتجمّد الواجهة (GPS على خيطها)
+    // وتحجب القرايات. هسي قفل صغير للكاش بس، والقراية والتحليل براه.
     fun listTrips(): List<Trip> {
         val dir = tripsDir() ?: return emptyList()
         val files = dir.listFiles { f -> f.name.startsWith("trip-") } ?: return emptyList()
@@ -273,17 +292,40 @@ object TripRecorder {
         val out = ArrayList<Trip>(files.size)
         for (f in files) {
             seen.add(f.name)
-            val cached = tripCache[f.name]
+            val cached = synchronized(cacheLock) { tripCache[f.name] }
             if (cached != null && cached.first == f.lastModified() && cached.second == f.length()) {
                 out.add(cached.third)
             } else {
                 val t = runCatching { fromJson(JSONObject(f.readText())) }.getOrNull() ?: continue
-                tripCache[f.name] = Triple(f.lastModified(), f.length(), t)
+                synchronized(cacheLock) {
+                    tripCache[f.name] = Triple(f.lastModified(), f.length(), t)
+                }
                 out.add(t)
             }
         }
-        tripCache.keys.retainAll(seen)
+        synchronized(cacheLock) { tripCache.keys.retainAll(seen) }
         return out.sortedByDescending { it.startMs }
+    }
+
+    /** مقارنة شهرية GPS (أساسية) مقابل ECU (داعمة): تجميع عند التقرير/الحفظ بس، من الكاش. */
+    fun monthlyComparison(refMs: Long = System.currentTimeMillis()): JSONObject {
+        val cal = java.util.Calendar.getInstance().apply { timeInMillis = refMs }
+        val y = cal.get(java.util.Calendar.YEAR); val m = cal.get(java.util.Calendar.MONTH)
+        val all = LinkedHashMap<Long, Trip>()
+        listTrips().forEach { all[it.id] = it }
+        current?.let { all[it.id] = it }
+        var gps = 0.0; var ecu = 0.0; var n = 0
+        for (tr in all.values) {
+            cal.timeInMillis = tr.startMs
+            if (cal.get(java.util.Calendar.YEAR) == y && cal.get(java.util.Calendar.MONTH) == m) {
+                gps += tr.primaryKm; ecu += tr.distanceKm; n++
+            }
+        }
+        return JSONObject().put("month", "%04d-%02d".format(y, m + 1)).put("trips", n)
+            .put("primaryGpsKm", gps).put("supportingEcuKm", ecu)
+            .put("diffKm", gps - ecu)
+            .put("diffPctVsEcu", if (ecu > 0.5) (gps - ecu) / ecu * 100 else JSONObject.NULL)
+            .put("note", "GPS is the primary distance shown everywhere; ECU km is supporting comparison only and stops during Bluetooth disconnects, so a monthly gap can simply be disconnect time, not a faulty car odometer.")
     }
 
     fun toJson(trip: Trip): JSONObject {
@@ -316,9 +358,18 @@ object TripRecorder {
             .put("startMs", p.startMs).put("endMs", p.endMs)
             .put("durationSec", if (p.endMs > 0) (p.endMs - p.startMs) / 1000 else 0)
             .put("gpsKmDuringDisconnect", p.gpsKmDuring).put("reason", p.reason)
-            .put("note", "Bluetooth disconnected: ECU distance stopped, GPS distance kept counting independently. This does NOT mean the car speedometer/odometer is faulty."))
-        o.put("bluetoothDisconnects", disc)
-        o.put("mergedDistanceKm", trip.mergedDistanceKm)
+            .put("label", if (p.reason == "ecu_silent")
+                "سكوت كمبيوتر/ECU silent (BLE stayed connected, NOT a Bluetooth disconnect)"
+                else "فصل بلوتوث/Bluetooth disconnect")
+            .put("note", if (p.reason == "ecu_silent")
+                "ECU silent (engine off / switch only) while BLE stayed connected: this is NOT a Bluetooth disconnect. ECU distance stopped, GPS kept counting independently. This does NOT mean the car speedometer/odometer is faulty."
+                else "Bluetooth disconnected: ECU distance stopped, GPS distance kept counting independently. This does NOT mean the car speedometer/odometer is faulty."))
+        o.put("bluetoothDisconnects", disc) // اسم قديم للتوافق؛ جواه فترات reason=ecu_silent دي سكوت كمبيوتر ما فصل بلوتوث
+        o.put("ecuSilentPeriods", trip.disconnects.count { it.reason == "ecu_silent" })
+        o.put("bluetoothDisconnectPeriods", trip.disconnects.count { it.reason != "ecu_silent" })
+        o.put("primaryDistanceKm", trip.primaryKm).put("primarySource", "GPS")
+        o.put("mergedDistanceKm", trip.mergedDistanceKm) // توافق قديم = GPS الأساسية
+        o.put("monthlyComparison", monthlyComparison(trip.startMs))
         o.put("ecuSegmentKm", trip.ecuSegmentKm).put("gpsSegmentKm", trip.gpsSegmentKm)
         val segs = JSONArray()
         for (s in trip.distanceSegments) segs.put(JSONObject()
@@ -326,9 +377,9 @@ object TripRecorder {
             .put("km", s.km))
         o.put("distanceSegments", segs)
         o.put("howToReadDistances", JSONObject()
-            .put("ecuDistanceKm", "Integrated from ECU speed ONLY while Bluetooth was connected. It stops during disconnects.")
+            .put("ecuDistanceKm", "Supporting comparison only. Integrated from ECU speed ONLY while Bluetooth was connected; stops during disconnects; never drives the displayed distance.")
             .put("gpsDistanceKm", "Independent GPS (phone/head unit). It keeps counting while Bluetooth is disconnected, as long as the app and GPS run.")
-            .put("mergedDistanceKm", "No double counting: ECU speed while Bluetooth connected + GPS only while Bluetooth disconnected. Source of each part is in distanceSegments. Fuel range and Trip A decrease by this merged distance.")
+            .put("primaryDistanceKm", "GPS distance. This is THE distance shown everywhere: last trip, Trip A/B, internal odometer, fuel range and consumption. ECU km (distanceKm) is supporting comparison only.")
             .put("gpsCaveat", "GPS is practically reliable outdoors, but can weaken or drop in tunnels, basements/underground parking, and dense covered areas; GPS km during such places may undercount.")
             .put("warning", "ECU km lower than GPS km after a Bluetooth disconnect is EXPECTED and is NOT evidence of a faulty car speedometer or odometer. Only compare ECU vs GPS over periods with no disconnect."))
         val g = JSONArray()
@@ -424,8 +475,8 @@ object TripAnalysis {
             "All RPM samples are zero while other values are constant: speed/RPM did not arrive or were stale, so idle km/L is not judged; it shows -- until moving."
         )
         if (trip.gpsMaxSpeed >= 5 && trip.maxSpeed == 0) add(
-            "GPS رأى حركة (${"%.0f".format(trip.gpsMaxSpeed)} كم/س) وسرعة الكمبيوتر صفر: المسافة المدمجة قد تنقص، وده خلل قراية لا دليل عطل عداد العربية.",
-            "GPS saw movement (${"%.0f".format(trip.gpsMaxSpeed)} km/h) while ECU speed was zero: merged distance may undercount; this is a reading gap, not proof of a faulty car speedometer."
+            "GPS رأى حركة (${"%.0f".format(trip.gpsMaxSpeed)} كم/س) وسرعة الكمبيوتر صفر: المسافة الأساسية GPS شغالة، وECU للمقارنة بس؛ ده خلل قراية لا دليل عطل عداد العربية.",
+            "GPS saw movement (${"%.0f".format(trip.gpsMaxSpeed)} km/h) while ECU speed was zero: primary GPS distance still counts, ECU is comparison only; a reading gap, not proof of a faulty car speedometer."
         )
 
         when {
@@ -510,8 +561,8 @@ object TripAnalysis {
         sb.appendLine("⚠ كيف تقرأ المسافات / HOW TO READ THE DISTANCES:")
         sb.appendLine("- مسافة الكمبيوتر ECU km: محسوبة من سرعة كمبيوتر العربية، وتتوقف تمامًا لما البلوتوث يفصل، وترجع تكمل لما يربط.")
         sb.appendLine("  ECU km is integrated from ECU speed ONLY while Bluetooth is connected; it stops during disconnects.")
-        sb.appendLine("- مسافة GPS km: مستقلة تمامًا من GPS التلفون/الشاشة، وتستمر تعدّ حتى والبلوتوث فاصل، طول ما التطبيق والGPS شغالين.")
-        sb.appendLine("  GPS km is independent and keeps counting while Bluetooth is disconnected (app + GPS running).")
+        sb.appendLine("- مسافة GPS km هي الأساسية الحقيقية الظاهرة في كل شي (آخر رحلة/Trip A/B/العداد/المدى/الاستهلاك)، وتستمر تعدّ حتى والبلوتوث فاصل.")
+        sb.appendLine("  GPS km is THE primary distance shown everywhere and keeps counting while Bluetooth is disconnected (app + GPS running). ECU km is supporting comparison only.")
         sb.appendLine("- عشان كده ECU أقل من GPS بعد فصل بلوتوث ده متوقع وطبيعي، وما معناه أبدًا إن عداد سرعة/كيلومترات العربية خربان.")
         sb.appendLine("  ECU km < GPS km after a Bluetooth disconnect is EXPECTED and is NOT evidence of a faulty car speedometer/odometer.")
         sb.appendLine("- المقارنة بين ECU وGPS كنسبة فرق صحيحة بس في فترات ما فيها فصل بلوتوث.")
@@ -529,9 +580,11 @@ object TripAnalysis {
             sb.appendLine("المسافة GPS في هذه الرحلة (مستقلة، تستمر مع فصل البلوتوث)/Distance GPS this trip (independent, continues during Bluetooth disconnect): ${"%.3f".format(trip.gpsDistanceKm)} km (= ${"%.0f".format(trip.gpsDistanceKm * 1000)} m/متر)$diff — نقاط مسار/trackpoints: ${trip.gpsPoints.size}")
             sb.appendLine("سرعة قصوى GPS/Max GPS speed: ${"%.0f".format(trip.gpsMaxSpeed)} km/h — قصوى ECU: ${trip.maxSpeed} km/h")
         } else sb.appendLine("GPS: لا نقاط مسار في هذه الرحلة/No GPS trackpoints")
-        sb.appendLine("المسافة المدمجة (بدون ازدواج)/Merged distance (no double counting): ${"%.2f".format(trip.mergedDistanceKm)} km = كمبيوتر/ECU ${"%.2f".format(trip.ecuSegmentKm)} km (بلوتوث متصل) + GPS ${"%.2f".format(trip.gpsSegmentKm)} km (بلوتوث فاصل بس)")
-        sb.appendLine("مدى الوقود وTrip A بينقصوا بالمسافة المدمجة دي، فالمشي بالGPS والبلوتوث فاصل بيخصم من المدى برضو.")
-        sb.appendLine("Fuel range and Trip A decrease by this merged distance, so GPS driving during a Bluetooth disconnect also reduces the range.")
+        sb.appendLine("المسافة الأساسية GPS/Primary GPS distance: ${"%.2f".format(trip.primaryKm)} km — كمبيوتر/ECU للمقارنة بس/supporting only: ${"%.2f".format(trip.distanceKm)} km")
+        val mc = TripRecorder.monthlyComparison(trip.startMs)
+        sb.appendLine("مقارنة شهرية/Monthly comparison ${mc.optString("month")}: GPS أساسية/primary ${"%.1f".format(mc.optDouble("primaryGpsKm"))} km مقابل ECU داعمة/supporting ${"%.1f".format(mc.optDouble("supportingEcuKm"))} km — فرق/diff ${"%+.1f".format(mc.optDouble("diffKm"))} km (${mc.optInt("trips")} رحلة/trips؛ فرق الشهر ممكن يكون زمن فصل بلوتوث بس)")
+        sb.appendLine("مدى الوقود وTrip A/B والعداد الداخلي بيتحركوا بمسافة GPS الأساسية دي بس.")
+        sb.appendLine("Fuel range, Trip A/B and the internal odometer move by this primary GPS distance only.")
         sb.appendLine("تنبيه GPS: برا في الهواء الطلق مضمون عمليًا، لكن في نفق/قبو/مواقف تحت الأرض ممكن يضعف أو يقطع ومسافته تنقص عن الحقيقي.")
         sb.appendLine("GPS caveat: practically reliable outdoors, but may weaken/drop in tunnels, basements or underground parking and undercount there.")
         if (trip.distanceSegments.isNotEmpty()) {
@@ -544,13 +597,17 @@ object TripAnalysis {
         // فترات فصل البلوتوث بزمنها ومسافة GPS خلالها
         if (trip.disconnects.isNotEmpty()) {
             val tf = SimpleDateFormat("HH:mm:ss", Locale.US)
-            sb.appendLine("فترات فصل البلوتوث/Bluetooth disconnect periods: ${trip.disconnects.size}")
+            val silentN = trip.disconnects.count { it.reason == "ecu_silent" }
+            val btN = trip.disconnects.size - silentN
+            sb.appendLine("فترات سكوت كمبيوتر/ECU-silent periods: $silentN — فترات فصل بلوتوث/Bluetooth disconnect periods: $btN")
             trip.disconnects.forEachIndexed { i, p ->
                 val endTxt = if (p.endMs > 0) tf.format(Date(p.endMs)) else "لسه فاصل/still disconnected"
                 val durSec = ((if (p.endMs > 0) p.endMs else System.currentTimeMillis()) - p.startMs) / 1000
-                sb.appendLine("  ${i + 1}) ${tf.format(Date(p.startMs))} → $endTxt (${durSec}s) — GPS خلال الفصل/GPS during disconnect: ${"%.2f".format(p.gpsKmDuring)} km — ECU خلال الفصل: 0 km (متوقفة بالفصل، لا عطل عداد)")
+                val label = if (p.reason == "ecu_silent") "سكوت كمبيوتر (البلوتوث رابط)/ECU silent (BLE connected)"
+                    else "فصل بلوتوث/Bluetooth disconnect"
+                sb.appendLine("  ${i + 1}) $label: ${tf.format(Date(p.startMs))} → $endTxt (${durSec}s) — GPS خلالها/GPS during: ${"%.2f".format(p.gpsKmDuring)} km — ECU خلالها: 0 km (متوقفة، لا عطل عداد)")
             }
-        } else sb.appendLine("فترات فصل البلوتوث/Bluetooth disconnect periods: لا يوجد/none")
+        } else sb.appendLine("فترات سكوت كمبيوتر/فصل بلوتوث/ECU-silent or Bluetooth disconnect periods: لا يوجد/none")
         // عدادات العربية والعداد الداخلي والفجوات
         sb.appendLine("عداد الكيلومترات من الكمبيوتر 01A6/Odometer from ECU (PID 01A6): " +
             (ExtraData.odometerKm?.let { "%.1f km".format(it) }
@@ -563,7 +620,7 @@ object TripAnalysis {
         sb.appendLine("العداد الداخلي المتراكم عبر كل الرحلات منذ التثبيت/التصفير — ما هو مسافة هذه الرحلة/Internal accumulated odometer across ALL trips since install/reset — NOT this trip distance: ${"%.1f".format(ExtraData.internalOdoKm)} km")
         if (ExtraData.untrackedKmTotal > 0)
             sb.appendLine("مسافة غير متتبعة مكتشفة من فرق عداد العربية (مشي والتطبيق مقفول/فاصل)/Untracked distance detected from car counter delta (driven with app closed/disconnected): مجموع/total ${"%.1f".format(ExtraData.untrackedKmTotal)} km، آخر فجوة/last gap ${"%.1f".format(ExtraData.lastGapKm)} km")
-        val avgL100 = if (trip.distanceKm > 0.5) trip.fuelLiters / trip.distanceKm * 100 else 0.0
+        val avgL100 = if (trip.primaryKm > 0.5) trip.fuelLiters / trip.primaryKm * 100 else 0.0
         sb.appendLine("وقود تقديري من MAF/Fuel est. from MAF: ${"%.2f".format(trip.fuelLiters)} L — ${"%.1f".format(avgL100)} L/100km — ${if (avgL100 > 0) "%.1f".format(100 / avgL100) else "--"} km/L")
         sb.appendLine("سرعة قصوى/Max speed: ${trip.maxSpeed} km/h — متوسط/Avg: ${"%.0f".format(trip.avgSpeed)} km/h")
         sb.appendLine("RPM أقصى/Max RPM: ${trip.maxRpm} — حرارة قصوى/Max coolant: ${trip.maxCoolant}°C")

@@ -86,12 +86,18 @@ object ConnDiag {
     }
 
     private var lastSaveAt = 0L
+    private val saveExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "benprado-diag-save").apply { isDaemon = true }
+    }
     private fun save() {
-        // v33 خفيف: تسلسل JSON التشخيص كله كل حدث كان تقيل؛ مرة كل 5 ثوانٍ كفاية
+        // v37: تسلسل JSON التشخيص في خيط خلفي، مرة كل 15 ثانية كفاية —
+        // ما يحجب خيط الاتصال ولا الواجهة وقت فصل البلوتوث/قفل السويتش.
         val now = System.currentTimeMillis()
-        if (now - lastSaveAt < 5000) return
+        if (now - lastSaveAt < 15_000) return
         lastSaveAt = now
-        runCatching { prefs?.edit()?.putString("last_diag_json", toJson().toString())?.apply() }
+        saveExecutor.execute {
+            runCatching { prefs?.edit()?.putString("last_diag_json", toJson().toString())?.apply() }
+        }
     }
 
     private fun clean(s: String): String =
@@ -170,10 +176,16 @@ object ConnDiag {
     }
 
     fun attemptStage(stage: String, detail: String = "") {
+        // v39: حدث المرحلة مرة واحدة عند الدخول فيها بس. حلقة انتظار
+        // قفل المحرك كانت بتسجل WAITING_IGNITION كل ~1.6 ثانية للأبد
+        // وتزحم الأحداث وتطرد أحداث الرحلة الحقيقية.
+        var duplicate = false
         synchronized(lock) {
+            duplicate = currentAttempt?.optString("lastStage") == stage
             currentAttempt?.put("lastStage", stage)
             if (detail.isNotBlank()) currentAttempt?.put("lastStageDetail", clean(detail))
         }
+        if (duplicate) return
         event("attempt_stage", "#$attemptSeq $stage $detail")
         save()
     }

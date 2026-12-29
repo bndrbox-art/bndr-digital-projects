@@ -40,13 +40,18 @@ object CarTracker {
     private fun queueFile(ctx: Context) = File(ctx.filesDir, "track_queue.jsonl")
 
     /** تُستدعى من مستمع GPS الموجود أصلًا في الواجهة — بدون أي مستمع إضافي. */
+    private var lastFixSavedAt = 0L
     fun onLocation(ctx: Context, loc: Location) {
-        val p = prefs(ctx)
-        p.edit()
-            .putString("track_last_lat", loc.latitude.toString())
-            .putString("track_last_lon", loc.longitude.toString())
-            .putLong("track_last_fix", loc.time)
-            .apply()
+        // v37: حفظ آخر موقع كل 10 ثوانٍ بس، ما كل نقطة GPS على خيط الواجهة
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastFixSavedAt >= 10_000) {
+            lastFixSavedAt = nowMs
+            prefs(ctx).edit()
+                .putString("track_last_lat", loc.latitude.toString())
+                .putString("track_last_lon", loc.longitude.toString())
+                .putLong("track_last_fix", loc.time)
+                .apply()
+        }
         checkMovement(ctx, loc)
         if (!enabled(ctx)) return
         val now = System.currentTimeMillis()
