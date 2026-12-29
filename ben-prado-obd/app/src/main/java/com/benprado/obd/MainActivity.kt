@@ -478,9 +478,15 @@ class MainActivity : Activity() {
      * مرة واحدة ونحدّث الملخص/المدى/آخر رحلة مرة واحدة، بدل الشغل كل 5 ثواني.
      */
     private fun checkEngineOff(cur: PradoState) {
-        if (cur.rpm > 400) { engineWasRunning = true; engineOffSince = 0L; return }
+        // سكوت ECU بعد ما المحرك كان شغال = قفل سويتش، حتى لو آخر دورات
+        // معروضة قديمة فوق 400 (ما وصل رد طازج يصفّرها).
+        if (cur.rpm > 400 && cur.statusCode != StatusCode.WAITING_IGNITION) {
+            engineWasRunning = true; engineOffSince = 0L; return
+        }
         if (!engineWasRunning) return
-        if (cur.speed > 0) { engineOffSince = 0L; return }
+        if (cur.speed > 0 && cur.statusCode != StatusCode.WAITING_IGNITION) {
+            engineOffSince = 0L; return
+        }
         val now = System.currentTimeMillis()
         if (engineOffSince == 0L) { engineOffSince = now; return }
         if (now - engineOffSince >= 15_000) {
@@ -2205,7 +2211,14 @@ gravity = Gravity.CENTER
 
     private var pendingExport: String? = null
 
-    private fun latestTrip(): Trip? = TripRecorder.current ?: TripRecorder.listTrips().firstOrNull()
+    // الرحلة الحالية التافهة (بدون محرك ومسافة شبه صفر، زي ما كان بيحصل
+    // بعد قفل السويتش) ما تخفي آخر رحلة حقيقية محفوظة في التصدير.
+    private fun latestTrip(): Trip? {
+        val cur = TripRecorder.current
+        val saved = TripRecorder.listTrips().firstOrNull { it.id != cur?.id }
+        val curReal = cur != null && (cur.maxRpm > 400 || cur.mergedDistanceKm > 0.1)
+        return if (curReal) cur else saved ?: cur
+    }
 
     private fun showExport() {
         val ar = S.arabic
@@ -2440,7 +2453,7 @@ gravity = Gravity.CENTER
     }
 
     private fun shareLatestTrip() {
-        val trip = TripRecorder.current ?: TripRecorder.listTrips().firstOrNull()
+        val trip = latestTrip()
         if (trip == null) {
             toast(if (S.arabic) "لا رحلة بعد — اتصل بالقطعة وسُق أولًا" else "No trip yet — connect and drive first")
             return

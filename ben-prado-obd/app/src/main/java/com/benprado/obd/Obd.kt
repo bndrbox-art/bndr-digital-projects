@@ -742,7 +742,11 @@ object ObdHub {
                     rpm = rpmRaw ?: state.rpm, speed = speedRaw ?: state.speed
                 )
                 publish(next)                 // رسم فوري بأحدث قيمة، بدون تكديس
-                TripRecorder.onSample(next)
+                // التسجيل من الردود الطازجة فقط: شريط السرعة ممكن يتحرك
+                // بالعرض، لكن عينة بقيم قديمة وقت سكوت ECU كانت بتعمل
+                // رحلة وهمية صفرية بعد قفل السويتش وتخفي الرحلة الحقيقية.
+                if (rpmRaw != null || speedRaw != null) TripRecorder.onSample(next)
+                else TripRecorder.onReadingsSilent()
 
                 // --- قيمة ثانوية واحدة كل ثانية فقط، وبينها دورات سرعة كثيرة ---
                 if (System.currentTimeMillis() - lastSecondaryAt >= 700) {
