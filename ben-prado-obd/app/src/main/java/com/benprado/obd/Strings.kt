@@ -65,9 +65,10 @@ object S {
         StatusCode.CONNECTING_BT -> t("جاري الاتصال بالبلوتوث: ${st.detail}", "Connecting Bluetooth: ${st.detail}")
         StatusCode.CONNECTING_WIFI -> t("جاري الاتصال بـ ${st.detail} ...", "Connecting to ${st.detail} ...")
         StatusCode.CONNECTED -> t("متصل — ${st.detail}", "Connected — ${st.detail}")
+        StatusCode.WAITING_IGNITION -> t("منتظر تدوير المحرك…", "Waiting for engine start…")
         StatusCode.RECONNECTING -> t("انقطع الاتصال — إعادة محاولة تلقائية (${st.detail})", "Connection lost — auto-reconnecting (${st.detail})")
         StatusCode.FAILED -> t("فشل الاتصال: ${st.detail}", "Connection failed: ${st.detail}")
     }
 }
 
-enum class StatusCode { DISCONNECTED, CONNECTING_BT, CONNECTING_WIFI, CONNECTED, RECONNECTING, FAILED }
+enum class StatusCode { DISCONNECTED, CONNECTING_BT, CONNECTING_WIFI, CONNECTED, WAITING_IGNITION, RECONNECTING, FAILED }

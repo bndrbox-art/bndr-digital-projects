@@ -11,8 +11,8 @@ android {
         applicationId 'com.benprado.obd'
         minSdk 21
         targetSdk 34
-        versionCode 32
-        versionName '31.0'
+        versionCode 34
+        versionName '33.0'
     }
 
     buildFeatures { buildConfig true }

@@ -141,8 +141,7 @@ object TripRecorder {
                 )
             )
         }
-        // حفظ دوري كل 30 ثانية حتى لا تضيع الرحلة لو أُغلق التطبيق
-        if (now - lastSaveMs > 10_000) { lastSaveMs = now; save(trip) }
+        // ملف الرحلة يتكتب مرة بعد قفل السويتش/الفصل، ما كل 10 ثواني
     }
 
     /** فصل مؤقت: الرحلة تبقى مفتوحة ومحفوظة، وتكمل عند إعادة الربط.
@@ -211,24 +210,47 @@ object TripRecorder {
         trip.disconnects.lastOrNull()?.takeIf { it.endMs == 0L }?.let { p ->
             p.gpsKmDuring = (trip.gpsDistanceKm - p.gpsKmAtStart).coerceAtLeast(0.0)
         }
-        if (pt.ts - lastSaveMs > 10_000) { lastSaveMs = pt.ts; save(trip) }
+        // لا حفظ دوري — مرة واحدة عند قفل السويتش
     }
 
     private fun fileFor(trip: Trip): File? = tripsDir()?.let { File(it, "trip-${trip.id}.json") }
 
     private fun deleteFile(trip: Trip) { runCatching { fileFor(trip)?.delete() } }
 
+    private val saveExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "benprado-trip-save").apply { isDaemon = true }
+    }
     @Synchronized
     fun save(trip: Trip) {
-        runCatching { fileFor(trip)?.writeText(toJson(trip).toString()) }
+        // v33: كتابة القرص في خيط خلفي، ما تحجب القرايات ولا الواجهة
+        val file = fileFor(trip) ?: return
+        val text = runCatching { toJson(trip).toString() }.getOrNull() ?: return
+        saveExecutor.execute { runCatching { file.writeText(text) } }
     }
 
+    // v33 خفيف: كاش للرحلات المقروءة — قبل كده كل تحديث ملخص (5 ثوانٍ)
+    // كان يقرأ ويحلل كل ملفات الرحلات JSON من القرص على خيط الواجهة،
+    // وده بيجمد الزر. هسي إعادة قراية بس لو ملف اتغير حجمه/زمنه.
+    private val tripCache = HashMap<String, Triple<Long, Long, Trip>>()
+    @Synchronized
     fun listTrips(): List<Trip> {
         val dir = tripsDir() ?: return emptyList()
         val files = dir.listFiles { f -> f.name.startsWith("trip-") } ?: return emptyList()
-        return files.mapNotNull { f ->
-            runCatching { fromJson(JSONObject(f.readText())) }.getOrNull()
-        }.sortedByDescending { it.startMs }
+        val seen = HashSet<String>()
+        val out = ArrayList<Trip>(files.size)
+        for (f in files) {
+            seen.add(f.name)
+            val cached = tripCache[f.name]
+            if (cached != null && cached.first == f.lastModified() && cached.second == f.length()) {
+                out.add(cached.third)
+            } else {
+                val t = runCatching { fromJson(JSONObject(f.readText())) }.getOrNull() ?: continue
+                tripCache[f.name] = Triple(f.lastModified(), f.length(), t)
+                out.add(t)
+            }
+        }
+        tripCache.keys.retainAll(seen)
+        return out.sortedByDescending { it.startMs }
     }
 
     fun toJson(trip: Trip): JSONObject {

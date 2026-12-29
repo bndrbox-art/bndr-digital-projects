@@ -85,7 +85,12 @@ object ConnDiag {
         }
     }
 
+    private var lastSaveAt = 0L
     private fun save() {
+        // v33 خفيف: تسلسل JSON التشخيص كله كل حدث كان تقيل؛ مرة كل 5 ثوانٍ كفاية
+        val now = System.currentTimeMillis()
+        if (now - lastSaveAt < 5000) return
+        lastSaveAt = now
         runCatching { prefs?.edit()?.putString("last_diag_json", toJson().toString())?.apply() }
     }
 

@@ -16,6 +16,7 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.SweepGradient
 import android.graphics.Typeface
+import android.os.Build
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
@@ -122,10 +123,16 @@ class DashboardView(context: Context) : View(context) {
     // الخلفية علامة مائية صورة البرادو بس (لا راجل ولا خوذة)
     private val pradoBmp = loadAsset("prado.png")
 
+    private val tfBold: Typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    private val tfCondensed: Typeface =
+        if (Build.VERSION.SDK_INT >= 26) Typeface.create("sans-serif-condensed", Typeface.BOLD)
+        else tfBold
+    private var bgCache: Bitmap? = null
+    private var bgKey = ""
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        typeface = tfBold
         textAlign = Paint.Align.CENTER
     }
     private val textLeft = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -152,9 +159,20 @@ class DashboardView(context: Context) : View(context) {
 
     private fun drawAll(c: Canvas) {
         val w = width.toFloat(); val h = height.toFloat()
-        drawShowroom(c, w, h)
-        // البرادو علامة مائية باهتة في الخلفية ملء الشاشة، في الاتجاهين
-        drawWatermark(c, w, h)
+        // v33 خفيف: الخلفية الثابتة (تدرجات + صورة البرادو المكبرة) تُرسم مرة
+        // واحدة في صورة مخزنة وتُعاد، بدل إعادة رسمها كل إطار على المعالج.
+        val key = "${width}x${height}-$mode-$dayMode"
+        if (bgCache == null || bgKey != key) {
+            bgCache?.recycle()
+            val bmp = Bitmap.createBitmap(maxOf(1, width), maxOf(1, height), Bitmap.Config.ARGB_8888)
+            val bc = Canvas(bmp)
+            drawShowroom(bc, w, h); drawWatermark(bc, w, h)
+            // البطاقات ثابتة: إطاراتها تترسم مرة واحدة هنا مع الخلفية وصورة البرادو،
+            // وكل إطار بعد كده بيغير الأرقام والعدادات بس.
+            drawStaticFrames(bc, w, h)
+            bgCache = bmp; bgKey = key
+        }
+        bgCache?.let { c.drawBitmap(it, 0f, 0f, null) }
         // السرعة يسار وRPM يمين: خطوط رأسية مدرجة بالجنبات،
         // والبطاقات مفروشة في النص عشان خلفية البرادو تظهر
         val barW = maxOf(w * 0.068f, 56f)
@@ -168,11 +186,9 @@ class DashboardView(context: Context) : View(context) {
             dispRpm / 6000f, "${kotlin.math.round(dispRpm).toInt()}", S.rpm, state.rpm > 4500, false)
         // إطارات تنعيم ~30fps لمنطقتي الشريطين فقط (أخف على الشاشة)،
         // وتقف أول ما القيمة المعروضة توصل القراية الحقيقية.
-        if (animating) {
-            val barRight = (w * 0.022f + barW + 8f).toInt()
-            postInvalidateDelayed(33, 0, 0, barRight, height)
-            postInvalidateDelayed(33, width - barRight, 0, width, height)
-        }
+        // v33: لا إعادة رسم إضافية للتنعيم — تحديث القرايات كل 150ms يقود
+        // الحركة، وإعادة الرسم الجزئية كانت ترسم الشاشة كاملة فعليًا.
+        @Suppress("UNUSED_VARIABLE") val unusedAnim = animating
         val cx0 = barW + w * 0.04f; val cw = w - 2 * cx0
         if (w > h) {
             drawMusic(c, cx0, h * 0.15f, cw, h * 0.13f)
@@ -183,10 +199,40 @@ class DashboardView(context: Context) : View(context) {
             drawTiles(c, cx0, h * 0.27f, cw, h * 0.44f)
             drawSummary(c, cx0, h * 0.74f, cw, h * 0.22f)
         }
-        if (mode == DriveMode.SPORT) drawSparks(c, w, h)
         drawWarnings(c, w)
     }
 
+
+    /** إطارات البطاقات الثابتة (مشغل + 6 بلاطات + ملخص) — تُرسم مرة في صورة الخلفية. */
+    private fun drawStaticFrames(c: Canvas, w: Float, h: Float) {
+        val barW = maxOf(w * 0.068f, 56f)
+        val cx0 = barW + w * 0.04f; val cw = w - 2 * cx0
+        val musicY: Float; val musicH: Float; val tilesY: Float; val tilesH: Float
+        val sumY: Float; val sumH: Float
+        if (w > h) {
+            musicY = h * 0.15f; musicH = h * 0.13f
+            tilesY = h * 0.315f; tilesH = h * 0.40f
+            sumY = h * 0.75f; sumH = h * 0.21f
+        } else {
+            musicY = h * 0.14f; musicH = h * 0.10f
+            tilesY = h * 0.27f; tilesH = h * 0.44f
+            sumY = h * 0.74f; sumH = h * 0.22f
+        }
+        glass(c, RectF(cx0, musicY, cx0 + cw, musicY + musicH), 20f)
+        val cols = 3; val gap = 10f
+        val tw = (cw - gap * (cols - 1)) / cols; val th = (tilesH - gap) / 2f
+        for (i in 0 until 6) {
+            val tx = cx0 + (i % cols) * (tw + gap)
+            val ty = tilesY + (i / cols) * (th + gap)
+            glass(c, RectF(tx, ty, tx + tw, ty + th), 18f)
+        }
+        glass(c, RectF(cx0, sumY, cx0 + cw, sumY + sumH), 20f)
+        val scw = cw / 3f
+        for (i in 1..2) {
+            stroke.color = if (dayMode) 0x22000000 else 0x22FFFFFF; stroke.strokeWidth = 1.2f
+            c.drawLine(cx0 + scw * i, sumY + sumH * 0.16f, cx0 + scw * i, sumY + sumH * 0.84f, stroke)
+        }
+    }
 
     /** خلفية معرض داكنة: فحمي متدرج، إضاءة علوية ناعمة، أرضية عاكسة هادئة. */
     private fun drawShowroom(c: Canvas, w: Float, h: Float) {
@@ -216,11 +262,6 @@ class DashboardView(context: Context) : View(context) {
     private fun glass(c: Canvas, rect: RectF, radius: Float = 26f) {
         fill.color = if (dayMode) 0x66FFFFFF else 0x14FFFFFF
         c.drawRoundRect(rect, radius, radius, fill)
-        // لمعة زجاج علوية
-        fill.shader = LinearGradient(0f, rect.top, 0f, rect.top + rect.height() * 0.5f,
-            intArrayOf(0x1AFFFFFF, 0x00FFFFFF), null, Shader.TileMode.CLAMP)
-        c.drawRoundRect(rect, radius, radius, fill)
-        fill.shader = null
         stroke.color = if (dayMode) 0x33000000 else 0x33FFFFFF; stroke.strokeWidth = 1.2f
         c.drawRoundRect(rect, radius, radius, stroke)
     }
@@ -334,7 +375,7 @@ class DashboardView(context: Context) : View(context) {
                     t > 0.35f -> 0xFF00E5A0.toInt()
                     else -> 0xFF00CFFF.toInt()
                 }
-                fill.setShadowLayer(12f, 0f, 0f, fill.color)
+                /* v33: بدون ظل برمجي — أتقل عملية رسم على شاشة MTK */
             } else {
                 fill.color = if (t > 0.82f) 0x33FF2D2D else if (dayMode) 0x26000000 else 0x22FFFFFF
                 fill.clearShadowLayer()
@@ -346,7 +387,7 @@ class DashboardView(context: Context) : View(context) {
                 text.color = if (litSeg) 0xFF10151C.toInt() else muted
                 text.textSize = min(26f, segW * 0.34f)
                 while (text.measureText(mark) > segW - 4f && text.textSize > 10f) text.textSize -= 1f
-                text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                text.typeface = tfBold
                 text.textAlign = Paint.Align.CENTER
                 c.drawText(mark,
                     rect.centerX(), rect.centerY() + text.textSize * 0.35f, text)
@@ -356,43 +397,17 @@ class DashboardView(context: Context) : View(context) {
         text.textAlign = Paint.Align.CENTER
         // الرقم كبير تحت الخط واسم العداد تحته
         text.color = ivory; text.textSize = min(72f, w * 0.62f)
-        text.typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+        text.typeface = tfCondensed
         while (text.measureText(value) > w * 1.35f && text.textSize > 18f) text.textSize -= 2f
         c.drawText(value, x + w / 2f, y + h + text.textSize * 0.95f, text)
         text.color = muted; text.textSize = min(30f, w * 0.28f)
         text.typeface = Typeface.DEFAULT
         while (text.measureText(label) > w * 1.5f && text.textSize > 11f) text.textSize -= 1f
         c.drawText(label, x + w / 2f, y + h + min(72f, w * 0.62f) * 0.95f + text.textSize * 1.25f, text)
-        text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        text.typeface = tfBold
     }
 
 
-
-    /** Sport: شرار صغير ناعم، حركة عشوائية طبيعية في كل الاتجاهات. */
-    private fun drawSparks(c: Canvas, w: Float, h: Float) {
-        val now = System.currentTimeMillis()
-        val intensity = maxOf(state.rpm / 6000f, speedFrac(state.speed.toFloat())).coerceIn(0f, 1f)
-        for (i in 0 until 70) {
-            val seed = i * 2654435761L
-            val cycle = 1400L + (seed % 1800L)
-            val ph = ((now + seed % 7000L) % cycle).toFloat() / cycle
-            val ox = w * (0.03f + ((seed shr 8) % 940L) / 1000f)
-            val oy = h * (0.15f + ((seed shr 20) % 800L) / 1000f)
-            val ang = ((seed shr 32) % 628L) / 100.0
-            val drift = (18f + (seed % 40L)) * (0.5f + intensity)
-            val sx = ox + (cos(ang) * drift * ph).toFloat() + sin(now / 700.0 + i * 2.3).toFloat() * 6f
-            val sy = oy + (sin(ang) * drift * ph).toFloat() - ph * h * 0.06f * intensity +
-                cos(now / 900.0 + i * 1.9).toFloat() * 5f
-            val fade = sin(ph * Math.PI).toFloat()
-            val a = (fade * 150).toInt().coerceIn(0, 255)
-            fill.color = if (i % 4 == 0) 0xFFFFE0B2.toInt() else 0xFFFFB74D.toInt()
-            fill.alpha = a
-            fill.clearShadowLayer()
-            c.drawCircle(sx, sy, 1.1f + (i % 3) * 0.6f, fill)
-        }
-        fill.alpha = 255
-        postInvalidateDelayed(50)
-    }
 
     /** عدّاد أكشن: قطع مضيئة، ألوانها حسب الصرفية (أخضر ECO) لا السرعة الممنوعة. */
     private fun drawGauge(c: Canvas, cx: Float, cy: Float, r: Float, fracRaw: Float,
@@ -427,7 +442,7 @@ class DashboardView(context: Context) : View(context) {
                     t > 0.35f -> 0xFF00E5A0.toInt()
                     else -> 0xFF00CFFF.toInt()
                 }
-                stroke.setShadowLayer(r * 0.07f, 0f, 0f, stroke.color)
+                
             } else {
                 stroke.color = if (t > 0.82f) 0x33FF2D2D else 0x1FFFFFFF
                 stroke.clearShadowLayer()
@@ -437,7 +452,7 @@ class DashboardView(context: Context) : View(context) {
         stroke.clearShadowLayer()
         // تدريج رقمي حول القوس
         text.color = muted; text.textSize = r * 0.13f
-        text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        text.typeface = tfBold
         for (i in 0..6) {
             val ang = Math.toRadians((135 + i * 45).toDouble())
             val num = if (label.contains("km") || label.contains("السرعة")) "${i * 40}" else "${i}"
@@ -446,20 +461,20 @@ class DashboardView(context: Context) : View(context) {
         }
         // الرقم في نص العداد تمامًا بخط أرقام احترافي عريض
         text.color = ivory; text.textSize = r * 0.42f
-        text.typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+        text.typeface = tfCondensed
         val vm = text.fontMetrics
         c.drawText(value, cx, cy - (vm.ascent + vm.descent) / 2f, text)
         text.color = muted; text.textSize = r * 0.15f
         text.typeface = Typeface.DEFAULT
         c.drawText(label, cx, cy + r * 0.42f, text)
-        text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        text.typeface = tfBold
     }
 
     /** مشغل موسيقى/قرآن في المستطيل الطويل: تحكم شمال، صورة واسم في النص، قائمة يمين. */
     private fun drawMusic(c: Canvas, x: Float, y: Float, w: Float, h: Float) {
         val rect = RectF(x, y, x + w, y + h)
         musicRect = rect
-        glass(c, rect, 20f)
+        // الإطار ثابت في صورة الخلفية — هنا النص والأزرار بس
         val third = w / 3f
         // التحكم شمال
         text.typeface = Typeface.DEFAULT; text.color = ivory
@@ -483,7 +498,7 @@ class DashboardView(context: Context) : View(context) {
         }
         val tx = artRect.right + 16f; val tw = x + third * 2f - tx - 8f
         text.textAlign = Paint.Align.LEFT
-        text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD); text.color = ivory
+        text.typeface = tfBold; text.color = ivory
         text.textSize = min(40f, h * 0.36f)
         var title = musicTitle.ifBlank { if (S.arabic) "مشغل الموسيقى" else "Music player" }
         while (text.measureText(title) > tw && title.length > 3) title = title.dropLast(1)
@@ -496,7 +511,7 @@ class DashboardView(context: Context) : View(context) {
         text.textAlign = Paint.Align.CENTER; text.color = ivory
         text.textSize = min(50f, h * 0.48f)
         c.drawText("☰", x + third * 2.5f, cy, text)
-        text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        text.typeface = tfBold
     }
 
     private fun drawTiles(c: Canvas, x: Float, y: Float, w: Float, h: Float) {
@@ -517,13 +532,7 @@ class DashboardView(context: Context) : View(context) {
             val ty = y + (i / cols) * (th + gap)
             val rect = RectF(tx, ty, tx + tw, ty + th)
             tileRects.add(rect)
-            glass(c, rect, 18f)
-            if (color != 0) {
-                // بطاقة منورة بلون القيمة (أخضر/أصفر/أحمر) زي زمان
-                fill.color = (color and 0x00FFFFFF) or 0x33000000; c.drawRoundRect(rect, 18f, 18f, fill)
-                stroke.color = color; stroke.strokeWidth = 2.2f
-                c.drawRoundRect(rect, 18f, 18f, stroke)
-            }
+            // البطاقة عادية ثابتة زي أخواتها — الرقم بس بيتلون (استهلاك برتقالي/أخضر)
             val cxTile = tx + tw / 2f
             // العنوان: يُصغَّر حتى يدخل عرض البلاطة، ومتمركز عموديًا بمقاييس الخط
             text.typeface = Typeface.DEFAULT
@@ -533,7 +542,7 @@ class DashboardView(context: Context) : View(context) {
             val lm = text.fontMetrics
             c.drawText(label, cxTile, ty + th * 0.30f - (lm.ascent + lm.descent) / 2f, text)
             // القيمة: داخل البلاطة حتمًا، متمركزة أفقيًا وعموديًا
-            text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            text.typeface = tfBold
             text.color = if (color != 0) color else ivory
             text.textSize = min(84f, th * 0.54f)
             while (text.measureText(value) > tw - 16f && text.textSize > 13f) text.textSize -= 1f
@@ -545,7 +554,6 @@ class DashboardView(context: Context) : View(context) {
     /** بديل المنحنى: ملخص آخر رحلة + مدى الوقود + صرفية آخر تفويلة. */
     private fun drawSummary(c: Canvas, x: Float, y: Float, w: Float, h: Float) {
         val rect = RectF(x, y, x + w, y + h)
-        glass(c, rect, 20f)
         summaryRect = rect
         val cols = summaryData.ifEmpty { listOf(
             Triple(summaryTitle, summaryLine, 0),
@@ -555,22 +563,18 @@ class DashboardView(context: Context) : View(context) {
         val cw = w / 3f
         cols.forEachIndexed { i, (title, value, color) ->
             val cx = x + cw * i + cw / 2f
-            if (i > 0) {
-                stroke.color = if (dayMode) 0x22000000 else 0x22FFFFFF; stroke.strokeWidth = 1.2f
-                c.drawLine(x + cw * i, y + h * 0.16f, x + cw * i, y + h * 0.84f, stroke)
-            }
             text.typeface = Typeface.DEFAULT; text.color = muted
             text.textSize = min(34f, h * 0.26f)
             while (text.measureText(title) > cw - 16f && text.textSize > 11f) text.textSize -= 1f
             c.drawText(title, cx, y + h * 0.34f, text)
-            text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            text.typeface = tfBold
             text.color = if (color != 0) color else ivory
             text.textSize = min(52f, h * 0.40f)
             val v = value.ifBlank { "--" }
             while (text.measureText(v) > cw - 14f && text.textSize > 12f) text.textSize -= 1f
             c.drawText(v, cx, y + h * 0.78f, text)
         }
-        text.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        text.typeface = tfBold
     }
 
     private fun drawWarnings(c: Canvas, w: Float) {

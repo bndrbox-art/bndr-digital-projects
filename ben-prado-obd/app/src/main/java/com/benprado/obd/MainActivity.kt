@@ -87,7 +87,16 @@ class MainActivity : Activity() {
     private var tracks: List<Track> = emptyList()
     private var trackIdx = -1
     private var player: MediaPlayer? = null
+    private val musicSaveHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val musicSaveTick = object : Runnable {
+        override fun run() {
+            saveMusicPosition()
+            if (player != null) musicSaveHandler.postDelayed(this, 2000)
+        }
+    }
     private var netCallback: ConnectivityManager.NetworkCallback? = null
+    private var engineWasRunning = false
+    private var engineOffSince = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -111,13 +120,11 @@ class MainActivity : Activity() {
             FuelCalc.tempFahrenheit = prefs.getBoolean("unit_f", false)
             TripRecorder.init(this)
             ConnDiag.init(this)
-            // v29: خدمة أمامية خفيفة (تسجيل GPS/إبقاء العملية) لو التشغيل التلقائي مفعّل
-            AutoLaunch.onAppOpened(this)
             prefs.edit().putInt("stat_opens", prefs.getInt("stat_opens", 0) + 1).apply()
             buildUi()
             dashboard.mode = if (prefs.getBoolean("sport", false)) DriveMode.SPORT else DriveMode.NORMAL
             dashboard.dayMode = prefs.getBoolean("day_mode", false)
-            updateSportBtn(); refreshSummary(); autoPlayMusic()
+            updateSportBtn(); refreshSummary(); autoPlayMusic(); runCatching { PrayerAlert.schedule(this) }
             // تحديث سعر 91 رسميًا عند وجود نت (صامت، لا يعطّل ولا يغيّر اليدوي)
             FuelPriceUpdater.maybeUpdate(this) { price ->
                 runOnUiThread {
@@ -224,6 +231,15 @@ class MainActivity : Activity() {
         }
         topBar.addView(flagBtn)
         root.addView(topBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        // شريط حالة صغير تحت: الحالة الحالية دائمًا ظاهرة حتى لو النافذة مخفية
+        val statusBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            setPadding(dp(12), dp(2), dp(12), dp(6))
+        }
+        statusView.gravity = Gravity.CENTER
+        favoritesView.gravity = Gravity.CENTER
+        statusBar.addView(statusView); statusBar.addView(favoritesView)
+        root.addView(statusBar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         updateFuelLamp(); updateWarnBtn(); updateGearBtn(); updateDayFlagBtns()
 
         setContentView(root)
@@ -251,9 +267,12 @@ class MainActivity : Activity() {
                         if (::warnBtn.isInitialized) updateWarnBtn()
                         if (::settingsBtn.isInitialized) updateGearBtn()
                     }
-                    if (System.currentTimeMillis() - lastSummaryAt >= 5000) {
+                    // الملخص/المدى/آخر رحلة: مرة بعد قفل السويتش (finalize) + أمان كل 5 دقائق،
+                    // ما كل 5 ثواني — قراية ملفات الرحلات المتكررة كانت بتجمد الزر.
+                    if (System.currentTimeMillis() - lastSummaryAt >= 300_000) {
                         lastSummaryAt = System.currentTimeMillis(); refreshSummary()
                     }
+                    checkEngineOff(cur)
                 }
             }, delay)
             }
@@ -300,7 +319,9 @@ class MainActivity : Activity() {
     private fun showOptions(root: View) {
         val ar = S.arabic
         val connected = ObdHub.state.connected || ObdHub.connPhase == ConnPhase.RECONNECTING ||
-            ObdHub.connPhase == ConnPhase.CONNECTING_ADAPTER || ObdHub.connPhase == ConnPhase.CONNECTING_ECU
+            ObdHub.connPhase == ConnPhase.CONNECTING_ADAPTER || ObdHub.connPhase == ConnPhase.CONNECTING_ECU ||
+            ObdHub.connPhase == ConnPhase.WAITING_IGNITION || ObdHub.connPhase == ConnPhase.ADAPTER_CONNECTED ||
+            ObdHub.connPhase == ConnPhase.ECU_CONNECTED
         data class Row(val icon: String, val label: String, val action: () -> Unit)
         val sections = listOf(
             (if (ar) "الاتصال" else "Connection") to listOf(
@@ -324,7 +345,8 @@ class MainActivity : Activity() {
                 Row("⛽", if (ar) "الوقود" else "Fuel") { showFuelMenu() },
                 Row("🎛", if (ar) "تخصيص الشاشة الرئيسية" else "Customize home screen") { showCustomizeMenu() },
                 Row("👤", if (ar) "ملفي الشخصي" else "My profile") { showPhoneSetting() },
-                Row("🚀", if (ar) "التشغيل التلقائي" else "Auto launch") { showAutoLaunchSettings() }
+                Row("🕌", if (ar) "الصلاة والأذان" else "Prayer & adhan") { showPrayerSettings() },
+                Row("📍", if (ar) "تتبع العربية GPS" else "Car GPS tracking") { showTrackingSettings() }
             ),
             (if (ar) "عن التطبيق" else "About") to listOf(
                 Row("ℹ", if (ar) "عن التطبيق" else "About") { showAbout() },
@@ -386,6 +408,14 @@ class MainActivity : Activity() {
     private var locationManager: LocationManager? = null
     private val gpsListener = object : LocationListener {
         override fun onLocationChanged(loc: Location) {
+            runCatching {
+                val dLat = kotlin.math.abs(loc.latitude - PrayerAlert.lat(this@MainActivity))
+                val dLon = kotlin.math.abs(loc.longitude - PrayerAlert.lon(this@MainActivity))
+                if (dLat > 0.05 || dLon > 0.05)
+                    PrayerAlert.saveLocation(this@MainActivity, loc.latitude, loc.longitude,
+                        if (S.arabic) "موقع GPS الحالي" else "Current GPS location")
+            }
+            CarTracker.onLocation(this@MainActivity, loc)
             TripRecorder.onGps(GpsPoint(loc.time, loc.latitude, loc.longitude,
                 if (loc.hasAltitude()) loc.altitude else 0.0,
                 if (loc.hasSpeed()) loc.speed * 3.6 else 0.0,
@@ -432,6 +462,25 @@ class MainActivity : Activity() {
                 connDialog = null
             }
         }, 900)
+    }
+
+    /**
+     * قفل السويتش: بعض الحساسات تموت وتبقى الحرارة/عدادات، أو الكل يموت مع سحب المفتاح.
+     * لو الدورات صفر والسرعة صفر 15 ثانية بعد ما المحرك كان شغال: نقفل ملف الرحلة
+     * مرة واحدة ونحدّث الملخص/المدى/آخر رحلة مرة واحدة، بدل الشغل كل 5 ثواني.
+     */
+    private fun checkEngineOff(cur: PradoState) {
+        if (cur.rpm > 400) { engineWasRunning = true; engineOffSince = 0L; return }
+        if (!engineWasRunning) return
+        if (cur.speed > 0) { engineOffSince = 0L; return }
+        val now = System.currentTimeMillis()
+        if (engineOffSince == 0L) { engineOffSince = now; return }
+        if (now - engineOffSince >= 15_000) {
+            engineWasRunning = false; engineOffSince = 0L
+            TripRecorder.finalizeCurrent()
+            lastSummaryAt = now
+            refreshSummary()
+        }
     }
 
     /** ملخص آخر رحلة + مدى وقود + صرفية آخر تفويلة للشريط التحت. */
@@ -509,11 +558,8 @@ class MainActivity : Activity() {
         val kmlRaw = FuelCalc.kmPerLiter(st.maf, st.speed)?.takeIf { it in 1.0..30.0 }
         if (kmlRaw != null) lastKml = if (lastKml == null) kmlRaw else lastKml!! * 0.7 + kmlRaw * 0.3
         val kmlNow = kmlRaw ?: lastKml ?: avgKml
-        val kmlColor = when {
-            kmlNow >= 8.0 -> 0xFF00E676.toInt()
-            kmlNow >= 6.0 -> 0xFFFFD600.toInt()
-            else -> 0xFFFF9800.toInt()
-        }
+        // رقم الاستهلاك بس: أخضر لو الصرفية كويسة، برتقالي لو عالية — البطاقة عادية
+        val kmlColor = if (kmlNow >= 7.0) 0xFF00E676.toInt() else 0xFFFF9800.toInt()
         dashboard.summaryData = homeSummary().map { key ->
             when (key) {
                 "range" -> Triple(summaryLabel(key), dashboard.rangeLine, 0)
@@ -624,22 +670,12 @@ class MainActivity : Activity() {
     private var pendingSurvey = false
     override fun onResume() {
         super.onResume()
-        AutoLaunch.activityVisible = true
-        AutoLaunch.cancelFullScreenNotification(this)
         if (pendingSurvey) { pendingSurvey = false; showSurvey() }
     }
 
     override fun onPause() {
-        AutoLaunch.activityVisible = false
+        saveMusicPosition()
         super.onPause()
-    }
-
-    /** إعادة فتح من التشغيل التلقائي والواجهة موجودة أصلًا في الخلفية. */
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        runCatching { startGps() }
-        runCatching { autoStartBluetooth() }
     }
 
     private fun prefs() = getSharedPreferences("benprado", MODE_PRIVATE)
@@ -794,7 +830,8 @@ class MainActivity : Activity() {
         runCatching {
             val uri = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
             val cols = arrayOf(MediaStore.Audio.Media._ID, MediaStore.Audio.Media.TITLE, MediaStore.Audio.Media.ARTIST)
-            contentResolver.query(uri, cols, "${MediaStore.Audio.Media.IS_MUSIC} != 0", null,
+            // كل الصوتيات: قرآن ومحاضرات مصنفة غير موسيقى غالبًا
+            contentResolver.query(uri, cols, null, null,
                 "${MediaStore.Audio.Media.TITLE} ASC")?.use { cur ->
                 while (cur.moveToNext() && out.size < 500) {
                     val id = cur.getLong(0)
@@ -819,18 +856,43 @@ class MainActivity : Activity() {
         }
         return true
     }
-    private fun playTrack(idx: Int) {
-        if (!ensureTracks()) return
-        trackIdx = ((idx % tracks.size) + tracks.size) % tracks.size
-        prefs().edit().putInt("music_track_idx", trackIdx).apply()
-        val tr = tracks[trackIdx]
+    /** حفظ آخر مقطع (بالرابط، ثابت لو ترتيب المكتبة اتغير) وآخر ثانية. */
+    private fun saveMusicPosition() {
+        val p = player ?: return
+        if (trackIdx !in tracks.indices) return
         runCatching {
+            prefs().edit()
+                .putInt("music_track_idx", trackIdx)
+                .putString("music_track_uri", tracks[trackIdx].uri.toString())
+                .putInt("music_position_ms", p.currentPosition.coerceAtLeast(0))
+                .apply()
+        }
+    }
+    private fun playTrack(idx: Int, resumeMs: Int = 0) {
+        if (!ensureTracks()) return
+        saveMusicPosition() // موضع المقطع الحالي قبل الانتقال لغيره
+        trackIdx = ((idx % tracks.size) + tracks.size) % tracks.size
+        val tr = tracks[trackIdx]
+        prefs().edit().putInt("music_track_idx", trackIdx)
+            .putString("music_track_uri", tr.uri.toString())
+            .putInt("music_position_ms", resumeMs.coerceAtLeast(0)).apply()
+        runCatching {
+            musicSaveHandler.removeCallbacks(musicSaveTick)
             player?.release()
             player = MediaPlayer().apply {
                 setDataSource(this@MainActivity, tr.uri)
-                setOnCompletionListener { stepTrack(1) }
-                prepare(); start()
+                setOnCompletionListener {
+                    // المقطع خلص: الموضع صفر، والتالي يبدأ من أوله
+                    prefs().edit().putInt("music_position_ms", 0).apply()
+                    stepTrack(1)
+                }
+                prepare()
+                // استرجاع آخر ثانية (بهامش ثانيتين من النهاية عشان ما يقفز للتالي)
+                if (resumeMs > 0 && duration > 0)
+                    seekTo(resumeMs.coerceIn(0, maxOf(0, duration - 2000)))
+                start()
             }
+            musicSaveHandler.postDelayed(musicSaveTick, 2000)
             dashboard.musicTitle = tr.title; dashboard.musicArtist = tr.artist
             dashboard.musicPlaying = true
             dashboard.musicArt = runCatching {
@@ -841,7 +903,11 @@ class MainActivity : Activity() {
                 pic?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) }
             }.getOrNull()
             dashboard.invalidate()
-        }.onFailure { toast(if (S.arabic) "ما قدرنا نشغّل الملف" else "Could not play this file") }
+        }.onFailure {
+            runCatching { player?.release() }; player = null
+            dashboard.musicPlaying = false; dashboard.invalidate()
+            toast(if (S.arabic) "ما قدرنا نشغّل الملف" else "Could not play this file")
+        }
     }
     private fun autoPlayMusic() {
         if (musicAutoStarted) return
@@ -851,15 +917,30 @@ class MainActivity : Activity() {
             am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, 3, 0)
         }
         android.os.Handler(mainLooper).postDelayed({
-            if (player?.isPlaying != true && ensureTracks())
-                playTrack(prefs().getInt("music_track_idx", 0))
+            if (player?.isPlaying != true && ensureTracks()) {
+                // آخر مقطع بالرابط أولًا (الترتيب ممكن يتغير)، ثم الرقم،
+                // ويبدأ من آخر ثانية محفوظة ما من الأول.
+                val savedUri = prefs().getString("music_track_uri", null)
+                val byUri = tracks.indexOfFirst { it.uri.toString() == savedUri }
+                val idx = if (byUri >= 0) byUri else prefs().getInt("music_track_idx", 0)
+                playTrack(idx, prefs().getInt("music_position_ms", 0))
+            }
         }, 1500)
     }
     private fun toggleMusic() {
         val p = player
-        if (p == null) { if (ensureTracks()) playTrack(if (trackIdx >= 0) trackIdx else 0); return }
+        if (p == null) {
+            if (ensureTracks()) {
+                val savedUri = prefs().getString("music_track_uri", null)
+                val byUri = tracks.indexOfFirst { it.uri.toString() == savedUri }
+                playTrack(if (byUri >= 0) byUri else if (trackIdx >= 0) trackIdx
+                          else prefs().getInt("music_track_idx", 0),
+                          prefs().getInt("music_position_ms", 0))
+            }
+            return
+        }
         runCatching {
-            if (p.isPlaying) { p.pause(); dashboard.musicPlaying = false }
+            if (p.isPlaying) { p.pause(); dashboard.musicPlaying = false; saveMusicPosition() }
             else { p.start(); dashboard.musicPlaying = true }
             dashboard.invalidate()
         }
@@ -910,36 +991,53 @@ class MainActivity : Activity() {
     }
 
 
-    /** إعداد التشغيل التلقائي (v29): مفعّل افتراضيًا + شرح صلاحية autostart. */
-    private fun showAutoLaunchSettings() {
+    /** قسم الصلاة والأذان: موقع + مواقيت اليوم + تنبيه قبل الأذان بـ5 دقائق + صوت. */
+    private fun showPrayerSettings() {
         val ar = S.arabic
-        val on = AutoLaunch.enabled(this)
+        val day = PrayerAlert.today(this)
+        val fmt = java.text.SimpleDateFormat("HH:mm", java.util.Locale.US)
+        val (nextName, nextAt) = PrayerAlert.nextPrayer(this)
+        val on = PrayerAlert.enabled(this)
+        val soundLabel = when (PrayerAlert.sound(this)) {
+            "tone" -> if (ar) "نغمة تنبيه" else "Notification tone"
+            "silent" -> if (ar) "بدون صوت (إشعار بس)" else "Silent (notification only)"
+            else -> if (ar) "«الله أكبر» بصوت عربي من الجهاز" else "\u201cAllahu Akbar\u201d device Arabic voice"
+        }
+        val times = day.list().joinToString("\n") { (n, t) -> "$n  ${fmt.format(java.util.Date(t))}" }
+        val (yr, yrDays) = PrayerAlert.yearInfo(this)
         val msg = if (ar) """
-الحالة: ${if (on) "مفعّل ✓" else "موقوف"}
+الموقع: ${PrayerAlert.locName(this)}
+(${ "%.4f".format(PrayerAlert.lat(this))}، ${"%.4f".format(PrayerAlert.lon(this))})
 
-مفعّل يعني: التطبيق بيفتح براه أول ما الشاشة تشتغل/العربية تدور (إقلاع، طاقة، بلوتوث، اتصال قطعة OBDII)، وخدمة خفيفة بتسجل رحلة GPS حتى لو الواجهة ما فتحت، عشان ما تنسى والرحلات تتسجل.
+مواقيت اليوم (حساب محلي بطريقة قطر):
+$times
 
-لو الشاشة الصينية منعت الفتح التلقائي، لازم تسمح يدويًا مرة واحدة:
-إعدادات الشاشة ← التطبيقات ← برادو بن ← التشغيل التلقائي (Autostart) فعّله، والبطارية خليها «بدون قيود»، واسمح بالإشعارات. بعض الشاشات عندها نفس الخيار باسم «بدء تلقائي» أو في «إدارة التطبيقات».
+الصلاة الجاية: $nextName ${fmt.format(java.util.Date(nextAt))}
+مواقيت سنة $yr كاملة محفوظة داخل التطبيق ($yrDays يوم، بدون تحديث يومي)
+التنبيه قبل الأذان بـ5 دقائق: ${if (on) "مفعّل ✓" else "موقوف"}
+الصوت: $soundLabel
 
-ملاحظة صريحة: قرايات كمبيوتر العربية ECU بتبدأ لما الواجهة تفتح وتربط BLE كالمعتاد؛ قبلها التسجيل GPS وزمن بس.
+المواقيت محسوبة على الجهاز بدون نت، وقد تختلف دقيقة أو دقيقتين عن جدول الأوقاف. صوت «الله أكبر» من نطق الجهاز العربي؛ ما في تسجيل أذان حرمي مضمّن لعدم وضوح ترخيص التسجيلات الجاهزة.
 """.trimIndent() else """
-Status: ${if (on) "On ✓" else "Off"}
+Location: ${PrayerAlert.locName(this)}
+(${ "%.4f".format(PrayerAlert.lat(this))}, ${"%.4f".format(PrayerAlert.lon(this))})
 
-When on, the app opens by itself as soon as the head unit powers up / the car starts (boot, power, Bluetooth, OBDII adapter connect), and a light service records a GPS trip even if the screen never opens, so trips are not missed.
+Today (local Qatar-method calculation):
+$times
 
-If the Chinese head unit blocks auto-start, allow it once manually:
-Head-unit Settings → Apps → Ben Prado → Autostart: enable it, set Battery to "Unrestricted", and allow notifications.
+Next prayer: $nextName ${fmt.format(java.util.Date(nextAt))}
+Full year $yr saved in-app ($yrDays days, no daily update)
+Alert 5 minutes before adhan: ${if (on) "On ✓" else "Off"}
+Sound: $soundLabel
 
-Honest note: ECU readings start when the UI opens and connects over BLE as usual; before that, recording is GPS + time only.
+Times are calculated on-device, no internet, and may differ by a minute or two from the Awqaf table. The voice is the device Arabic TTS; no Haram adhan recording is bundled because ready recordings' licensing is unclear.
 """.trimIndent()
         lateinit var dlg: AlertDialog
         val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(8))
+            orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(12), dp(20), dp(8))
         }
         col.addView(TextView(this).apply {
-            text = msg; textSize = 15f; setTextColor(0xFFF4F1EA.toInt())
+            text = msg; textSize = 16f; setTextColor(0xFFF4F1EA.toInt())
             setPadding(0, 0, 0, dp(12))
         })
         fun btn(label: String, action: () -> Unit) {
@@ -949,46 +1047,182 @@ Honest note: ECU readings start when the UI opens and connects over BLE as usual
                 setOnClickListener { action() }
             })
         }
-        btn(if (on) (if (ar) "إيقاف التشغيل التلقائي" else "Turn auto launch off")
-            else (if (ar) "تفعيل التشغيل التلقائي" else "Turn auto launch on")) {
-            AutoLaunch.setEnabled(this, !on)
-            dlg.dismiss()
-            toast(if (!on) (if (ar) "التشغيل التلقائي مفعّل ✓" else "Auto launch on ✓")
-                  else (if (ar) "التشغيل التلقائي موقوف" else "Auto launch off"))
+        btn(if (on) (if (ar) "إيقاف تنبيه قبل الأذان" else "Turn pre-adhan alert off")
+            else (if (ar) "تفعيل تنبيه قبل الأذان بـ5 دقائق" else "Turn 5-minute pre-adhan alert on")) {
+            PrayerAlert.setEnabled(this, !on); dlg.dismiss(); showPrayerSettings()
         }
-        btn(if (ar) "إعدادات التطبيق في الشاشة (Autostart)" else "App settings (Autostart)") {
-            runCatching {
-                startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
-                    .setData(Uri.parse("package:$packageName")))
-            }.onFailure { toast(if (ar) "ما قدرت أفتح الإعدادات" else "Could not open settings") }
-        }
-        btn(if (ar) "استثناء من قيود البطارية" else "Battery unrestricted") {
-            val req = Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
-                .setData(Uri.parse("package:$packageName"))
-            runCatching { startActivity(req) }.onFailure {
-                runCatching {
-                    startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                }
+        btn(if (ar) "الصوت: $soundLabel" else "Sound: $soundLabel") {
+            val next = when (PrayerAlert.sound(this)) {
+                "tts" -> "tone"; "tone" -> "silent"; else -> "tts"
             }
+            PrayerAlert.setSound(this, next); dlg.dismiss(); showPrayerSettings()
+        }
+        btn(if (ar) "تجربة الصوت الآن" else "Test sound now") {
+            PrayerAlert.playSound(this)
+        }
+        btn(if (ar) "🔄 تحديث الموقع والمواقيت (GPS)" else "🔄 Update location & times (GPS)") {
+            if (updatePrayerLocationFromGps()) { dlg.dismiss(); showPrayerSettings() }
+        }
+        btn(if (ar) "🔄 تجديد مواقيت السنة كاملة" else "🔄 Regenerate full-year times") {
+            val days = PrayerAlert.ensureYear(this, force = true)
+            PrayerAlert.schedule(this)
+            toast(if (ar) "اتجددت مواقيت السنة ($days يوم) ✓" else "Year times regenerated ($days days) ✓")
+            dlg.dismiss(); showPrayerSettings()
         }
         val scroll = ScrollView(this).apply { addView(col) }
         dlg = AlertDialog.Builder(this)
-            .setTitle(if (ar) "🚀 التشغيل التلقائي" else "🚀 Auto launch")
-            .setView(scroll)
-            .setNegativeButton(S.cancel, null).create()
+            .setTitle(if (ar) "🕌 الصلاة والأذان" else "🕌 Prayer & adhan")
+            .setView(scroll).setNegativeButton(S.cancel, null).create()
         dlg.showRtl()
     }
 
+    @SuppressLint("MissingPermission")
+    private fun updatePrayerLocationFromGps(): Boolean {
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) !=
+                PackageManager.PERMISSION_GRANTED) {
+            requestNeededPermissions(); startGps()
+            toast(if (S.arabic) "فعّل إذن الموقع ثم جرّب التحديث تاني"
+                  else "Allow location, then try updating again")
+            return false
+        }
+        startGps()
+        val lm = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+        val loc = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+            .mapNotNull { runCatching { lm?.getLastKnownLocation(it) }.getOrNull() }
+            .maxByOrNull { it.time }
+        if (loc == null) {
+            toast(if (S.arabic) "لسه ما في موقع GPS — المواقيت على الريان، جرّب بعد لحظة"
+                  else "No GPS fix yet — times stay on Al Rayyan, try again shortly")
+            return false
+        }
+        PrayerAlert.saveLocation(this, loc.latitude, loc.longitude,
+            if (S.arabic) "موقع GPS الحالي" else "Current GPS location")
+        toast(if (S.arabic) "اتحدث الموقع والمواقيت ✓" else "Location & times updated ✓")
+        return true
+    }
+
+
+    /**
+     * تتبع العربية من GPS الشاشة: كل مستخدم يدخل رقمه ورمز الربط ورابط سيرفره
+     * بنفسه بعد التثبيت (ما في رقم ثابت)، ونفس الرمز يدخله في تطبيق التلفون.
+     */
     private fun showAbout() {
         val ar = S.arabic
         val msg = if (ar)
-            "برادو — قارئ OBD2 لبرادو 4 و6 سلندر عبر ELM327 بلوتوث.\n\nالمطور: بندر\nالإصدار: ${BuildConfig.VERSION_NAME}\n\nجميع الحقوق محفوظة © بندر"
+            "برادو بن — قارئ OBD2 لبرادو 4 و6 سلندر عبر ELM327 بلوتوث.\n\nالمطور: بندر\nالإصدار: ${BuildConfig.VERSION_NAME}\n\nجميع الحقوق محفوظة © بندر"
         else
             "Ben Prado — OBD2 reader for Prado 2006 GX via ELM327 Bluetooth.\n\nDeveloper: Bndr\nVersion: ${BuildConfig.VERSION_NAME}\n\nAll rights reserved © Bndr"
         AlertDialog.Builder(this)
             .setTitle(if (ar) "عن التطبيق" else "About")
             .setMessage(msg)
             .setPositiveButton(S.ok, null).showRtl()
+    }
+
+    private fun showTrackingSettings() {
+        val ar = S.arabic; val p = prefs()
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), dp(8))
+        }
+        fun field(hint: String, value: String, phone: Boolean = false) = EditText(this).apply {
+            this.hint = hint; setSingleLine(true); setText(value)
+            if (phone) inputType = android.text.InputType.TYPE_CLASS_PHONE
+            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) }
+        }
+        val lastFix = p.getLong("track_last_fix", 0)
+        val info = if (ar) """
+الحالة: ${if (CarTracker.enabled(this)) "التتبع شغال ✓" else "التتبع موقوف"}${if (p.getBoolean("track_parked", false)) " • تنبيه الحركة شغال" else ""}
+آخر موقع: ${if (lastFix > 0) SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(lastFix)) else "لسه ما في"} • نقاط منتظرة الإرسال: ${CarTracker.queuedCount(this)}
+
+كل مستخدم يدخل رقم تلفونه ورمز ربط من عنده هنا، ويدخل نفس الرمز في تطبيق التلفون عشان يشوف العربية. الموقع بيترسل لرابط السيرفر البتكتبه إنت بس، أول ما الشاشة تلقى نت؛ ولو ما في نت النقاط بتتحفظ وتترسل لما يرجع.
+
+⚠️ حدود صريحة: التتبع شغال والشاشة شغالة وفيها كهرباء وبرادو بن مفتوح. الشاشة طافية أو البطارية مفصولة أو ما في نت = ما في موقع جديد يوصل تلفونك. للتتبع والعربية مطفية وواقفة لازم جهاز GPS منفصل بشريحة وبطارية.
+""".trimIndent() else """
+Status: ${if (CarTracker.enabled(this)) "Tracking on ✓" else "Tracking off"}${if (p.getBoolean("track_parked", false)) " • movement alert on" else ""}
+Last fix: ${if (lastFix > 0) SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(lastFix)) else "none yet"} • queued points: ${CarTracker.queuedCount(this)}
+
+Each user enters their own phone number and a pairing code here, and the same code in the phone app. Location is sent only to the server URL you enter, as soon as the head unit has internet; offline points are stored and sent when internet returns.
+
+⚠️ Honest limits: tracking works while the head unit is powered and Ben Prado is open. Screen off, battery disconnected, or no internet = no new location reaches your phone. Tracking a parked, switched-off car needs a separate GPS device with SIM and battery.
+""".trimIndent()
+        col.addView(TextView(this).apply {
+            text = info; textSize = 15f; setTextColor(0xFFF4F1EA.toInt()); setPadding(0, 0, 0, dp(10))
+        })
+        val phoneF = field(if (ar) "رقم تلفونك" else "Your phone number", userPhone(), phone = true)
+        val codeF = field(if (ar) "رمز الربط (نفسه في تطبيق التلفون)" else "Pairing code (same in phone app)",
+            p.getString("track_code", "") ?: "")
+        val urlF = field(if (ar) "رابط السيرفر https://…" else "Server URL https://…",
+            p.getString("track_server_url", "") ?: "")
+        col.addView(phoneF); col.addView(codeF); col.addView(urlF)
+        lateinit var dlg: AlertDialog
+        fun btn(label: String, action: () -> Unit) {
+            col.addView(Button(this).apply {
+                text = label; textSize = 17f; isAllCaps = false
+                layoutParams = LinearLayout.LayoutParams(-1, dp(54)).apply { bottomMargin = dp(8) }
+                setOnClickListener { action() }
+            })
+        }
+        fun saveFields() {
+            p.edit()
+                .putString("user_phone", phoneF.text.toString().trim())
+                .putString("track_code", codeF.text.toString().trim())
+                .putString("track_server_url", urlF.text.toString().trim())
+                .apply()
+        }
+        btn(if (CarTracker.enabled(this)) (if (ar) "إيقاف التتبع" else "Turn tracking off")
+            else (if (ar) "تشغيل التتبع" else "Turn tracking on")) {
+            saveFields()
+            val on = !CarTracker.enabled(this)
+            p.edit().putBoolean("track_enabled", on).apply()
+            if (on) startGps()
+            dlg.dismiss(); showTrackingSettings()
+        }
+        btn(if (p.getBoolean("track_parked", false))
+                (if (ar) "إلغاء تنبيه الحركة" else "Cancel movement alert")
+            else (if (ar) "🅿️ وضع الوقوف: نبّهني لو العربية اتحركت" else "🅿️ Parked mode: alert if car moves")) {
+            saveFields()
+            if (p.getBoolean("track_parked", false)) {
+                p.edit().putBoolean("track_parked", false).apply()
+            } else {
+                val lat = p.getString("track_last_lat", null); val lon = p.getString("track_last_lon", null)
+                if (lat == null || lon == null) {
+                    toast(if (ar) "انتظر أول موقع GPS" else "Wait for first GPS fix"); return@btn
+                }
+                p.edit().putBoolean("track_parked", true)
+                    .putString("track_anchor_lat", lat).putString("track_anchor_lon", lon).apply()
+            }
+            dlg.dismiss(); showTrackingSettings()
+        }
+        btn(if (ar) "احفظ وجرّب الإرسال" else "Save & test sending") {
+            saveFields()
+            toast(if (ar) "جاري التجربة…" else "Testing…")
+            CarTracker.testSend(this) { ok, sent ->
+                runOnUiThread {
+                    toast(when {
+                        ok -> if (ar) "✅ الإرسال شغال (اترسلت $sent نقطة)" else "✅ Sending works ($sent points sent)"
+                        urlF.text.isBlank() -> if (ar) "حط رابط السيرفر أول" else "Enter the server URL first"
+                        !CarTracker.hasInternet(this) -> if (ar) "ما في نت هسي — النقاط محفوظة" else "No internet now — points stored"
+                        else -> if (ar) "❌ السيرفر ما رد — راجع الرابط والرمز" else "❌ Server did not respond — check URL/code"
+                    })
+                }
+            }
+        }
+        btn(if (ar) "شارك آخر موقع" else "Share last location") {
+            val lat = p.getString("track_last_lat", null); val lon = p.getString("track_last_lon", null)
+            if (lat == null || lon == null) {
+                toast(if (ar) "لسه ما في موقع" else "No location yet")
+            } else {
+                startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT,
+                        (if (ar) "موقع العربية: " else "Car location: ") + "https://maps.google.com/?q=$lat,$lon")
+                }, if (ar) "شارك الموقع" else "Share location"))
+            }
+        }
+        dlg = AlertDialog.Builder(this)
+            .setTitle(if (ar) "📍 تتبع العربية GPS" else "📍 Car GPS tracking")
+            .setView(ScrollView(this).apply { addView(col) })
+            .setNegativeButton(S.cancel, null).create()
+        dlg.showRtl()
     }
 
     private fun showPrivacy() {
@@ -1000,7 +1234,7 @@ Honest note: ECU readings start when the UI opens and connects over BLE as usual
 ٢. لا حسابات ولا تسجيل: التطبيق لا يطلب اسمك أو بريدك أو رقمك.
 ٣. لا تتبّع ولا إعلانات: لا أدوات تحليلات ولا إعلانات ولا بيع بيانات.
 ٤. المشاركة باختيارك فقط: تقرير «حلّل بالذكاء الاصطناعي» لا يُرسل إلا عندما تضغط الزر وتختار بنفسك أين تبعته.
-٥. إذن البلوتوث للاتصال بقطعة ELM327، وإذن الموقع لتسجيل مسار رحلاتك GPS على جهازك فقط — لا يُرسل لأي جهة، وتقدر ترفضه ويشتغل التطبيق بدونه.
+٥. إذن البلوتوث للاتصال بقطعة ELM327، وإذن الموقع لتسجيل مسار رحلاتك GPS على جهازك. تتبع العربية اختياري وموقوف افتراضيًا: لو فعّلته وحطيت رابط سيرفرك ورمز الربط، موقعك بيترسل لسيرفرك بس عشان تشوفه في تلفونك؛ بدون تفعيل ما بيترسل أي موقع.
 ٦. إحصاءات صفحة الإدارة (مرات الفتح/التحليل/الرحلات ونتائج الاستبيان) محلية على جهازك فقط. إحصاءات كل المستخدمين تحتاج سيرفرًا لاحقًا ولن تُفعَّل إلا بموافقتك الصريحة.
 ٧. المشغل الصوتي: يقرأ ملفاتك الصوتية من جهازك بإذنك ويشغّلها محليًا، لا يرفعها ولا يشاركها.
 ٨. مزامنة Google Sheet (اختيارية): لو حطيت رابط المزامنة في الإدارة، تُرسل تقارير رحلاتك وتفويلاتك لذلك الرابط فقط تلقائيًا عند وجود نت. بدون رابط لا يُرسل شيء.
@@ -1015,7 +1249,7 @@ Ben Prado Privacy Policy
 2. No accounts: the app never asks for your name, email or number.
 3. No tracking or ads: no analytics, no advertising, no data selling.
 4. Sharing only by your choice: the AI-analysis report is sent only when you tap the button and choose where to send it.
-5. Bluetooth connects to the ELM327 adapter; location records your trip GPS track on your device only — never sent anywhere, and the app works without it if you decline.
+5. Bluetooth connects to the ELM327 adapter; location records your trip GPS track on your device. Car tracking is optional and off by default: if you enable it and enter your server URL and pairing code, your location is sent only to your server so you can see it on your phone; without enabling it, no location is sent.
 6. Admin-page statistics (opens/analyses/trips and survey answers) are local to your device. Statistics across all users would require a server later and will only be enabled with your explicit consent.
 7. Audio player: reads your audio files on your device with your permission and plays them locally; nothing is uploaded or shared.
 8. Google Sheet sync (optional): if you set a sync URL in Admin, trip/fuel reports are sent only to that URL automatically when online. Without a URL, nothing is sent.
@@ -1105,6 +1339,8 @@ Note: these are your device's statistics only. Statistics across all users requi
 
     override fun onDestroy() {
         runCatching { locationManager?.removeUpdates(gpsListener) }
+        saveMusicPosition()
+        musicSaveHandler.removeCallbacks(musicSaveTick)
         runCatching { player?.release() }
         runCatching {
             netCallback?.let { cb ->
@@ -1157,6 +1393,7 @@ gravity = Gravity.CENTER
             perms += Manifest.permission.BLUETOOTH_SCAN
         }
         perms += Manifest.permission.ACCESS_FINE_LOCATION
+        // لا طلب إشعارات عند الفتح: كان من محيط v29-v32 المشتبه في إعادة بدء الاتصال
         return perms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
     }
 
@@ -1170,7 +1407,12 @@ gravity = Gravity.CENTER
         runCatching { startGps() }
         if (requestCode == 1) {
             pendingBtFlow = false
-            if (neededPermissions().isEmpty()) {
+            // رفض الموقع/الإشعارات ما يمنع البلوتوث؛ الفشل لصلاحية BT بس
+            val btMissing = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+                listOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
+                    .any { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+            else false
+            if (!btMissing) {
                 autoBtStarted = false
                 autoStartBluetooth()
             } else {
@@ -1202,7 +1444,14 @@ gravity = Gravity.CENTER
             .setTitle(if (ar) "حالة الاتصال" else "Connection status")
             .setView(scroll)
             .setPositiveButton(if (ar) "إخفاء" else "Hide", null)
-            .setNeutralButton(if (ar) "إعادة المحاولة" else "Retry") { _, _ -> chooseBluetoothDevice() }
+            .setNeutralButton(if (ar) "إعادة المحاولة" else "Retry") { _, _ ->
+                // ما نهدم اتصال شغال/منتظر تدوير بدوسة إعادة محاولة
+                if (ObdHub.connPhase == ConnPhase.FAILED ||
+                    ObdHub.connPhase == ConnPhase.DISCONNECTED ||
+                    ObdHub.connPhase == ConnPhase.IDLE) chooseBluetoothDevice()
+                else toast(if (S.arabic) "الاتصال شغال — ما في داعي لإعادة المحاولة"
+                           else "Connection is active — no retry needed")
+            }
             .create()
         connAutoHideScheduled = false
         connDialog?.showRtl()
@@ -1214,40 +1463,40 @@ gravity = Gravity.CENTER
         val steps = connStepsView ?: return
         if (connDialog?.isShowing != true) return
         val ar = S.arabic
+        // v32: حالة واحدة فقط في أي لحظة — لا قائمة خطوات تجمع
+        // «متصل ✓» و«منتظر التدوير» و«فشل» في شاشة واحدة، ولا سجل
+        // قديم تحت الحالة الحالية. التشخيص الكامل في تقرير JSON.
         val phase = ObdHub.connPhase
-        val order = listOf(
-            ConnPhase.SCANNING to (if (ar) "جاري البحث عن القطعة" else "Searching for adapter"),
-            ConnPhase.FOUND to (if (ar) "وجدنا القطعة" else "Adapter found"),
-            ConnPhase.CONNECTING_ADAPTER to (if (ar) "جاري الاتصال بالقطعة" else "Connecting to adapter"),
-            ConnPhase.ADAPTER_CONNECTED to (if (ar) "متصل بالقطعة (ELM327 يرد)" else "Connected to adapter (ELM327 replies)"),
-            ConnPhase.CONNECTING_ECU to (if (ar) "جاري الاتصال بكمبيوتر السيارة ECU" else "Connecting to car ECU"),
-            ConnPhase.ECU_CONNECTED to (if (ar) "متصل بكمبيوتر السيارة ✓" else "Connected to car ECU ✓"),
-            ConnPhase.WAITING_IGNITION to (if (ar) "منتظر تدوير المحرك…" else "Waiting for engine start…")
-        )
-        val curIdx = order.indexOfFirst { it.first == phase }
-        val sb = StringBuilder()
-        order.forEachIndexed { i, (_, label) ->
-            val mark = when {
-                phase == ConnPhase.ECU_CONNECTED -> "✅"
-                phase == ConnPhase.FAILED || phase == ConnPhase.DISCONNECTED ->
-                    if (i < maxOf(curIdx, 0)) "✅" else "○"
-                i < curIdx -> "✅"
-                i == curIdx -> "⏳"
-                else -> "○"
-            }
-            sb.append("$mark  $label\n")
+        val label = when (phase) {
+            ConnPhase.IDLE -> if (ar) "غير متصل" else "Disconnected"
+            ConnPhase.SCANNING -> if (ar) "جاري البحث عن القطعة…" else "Searching for adapter…"
+            ConnPhase.FOUND -> if (ar) "وجدنا القطعة" else "Adapter found"
+            ConnPhase.CONNECTING_ADAPTER -> if (ar) "جاري الاتصال بالقطعة…" else "Connecting to adapter…"
+            ConnPhase.ADAPTER_CONNECTED -> if (ar) "متصل بالقطعة" else "Connected to adapter"
+            ConnPhase.CONNECTING_ECU -> if (ar) "جاري الاتصال بكمبيوتر السيارة…" else "Connecting to car ECU…"
+            ConnPhase.ECU_CONNECTED -> if (ar) "متصل بكمبيوتر السيارة ✓" else "Connected to car ECU ✓"
+            ConnPhase.WAITING_IGNITION -> if (ar) "منتظر تدوير المحرك…" else "Waiting for engine start…"
+            ConnPhase.FAILED -> if (ar) "فشل الاتصال" else "Connection failed"
+            ConnPhase.DISCONNECTED -> if (ar) "غير متصل" else "Disconnected"
+            ConnPhase.RECONNECTING -> if (ar) "إعادة اتصال تلقائية…" else "Reconnecting…"
         }
-        when (phase) {
-            ConnPhase.FAILED -> sb.append("\n✗ ").append(if (ar) "فشل: " else "Failed: ")
-                .append(ObdHub.connDetail)
-            ConnPhase.DISCONNECTED -> sb.append("\n⏹ ").append(
-                if (ar) "غير متصل" else "Disconnected")
-                .append(if (ObdHub.connDetail.isNotBlank()) " — ${ObdHub.connDetail}" else "")
-            ConnPhase.RECONNECTING -> sb.append("\n⏳ ").append(ObdHub.connDetail)
-            else -> if (ObdHub.connDetail.isNotBlank()) sb.append("\n").append(ObdHub.connDetail)
+        val icon = when (phase) {
+            ConnPhase.ECU_CONNECTED, ConnPhase.ADAPTER_CONNECTED, ConnPhase.FOUND -> "✅"
+            ConnPhase.FAILED -> "✗"
+            ConnPhase.DISCONNECTED, ConnPhase.IDLE -> "⏹"
+            else -> "⏳"
         }
-        steps.text = sb.toString().trim()
-        connLogView?.text = ObdHub.connLog.takeLast(8).joinToString("\n") { "• ${it.detail}" }
+        // التفصيل يظهر بس لو بيضيف معلومة وما بيكرر الحالة نفسها،
+        // ورسالة الفشل تظهر حصرًا لما الحالة الحالية فشل فعلًا.
+        val detail = ObdHub.connDetail.trim()
+        val detailAdds = detail.isNotBlank() &&
+            !detail.contains("منتظر تدوير") && !detail.contains("Waiting for engine") &&
+            !detail.contains("متصل بكمبيوتر") && !detail.contains("ECU connected") &&
+            !detail.contains("جاري الاتصال بكمبيوتر") &&
+            !(phase != ConnPhase.FAILED && detail.contains("ما لقينا قطعة"))
+        steps.text = if (detailAdds) "$icon  $label\n\n$detail" else "$icon  $label"
+        connLogView?.text = ""
+        connLogView?.visibility = View.GONE
         renderFoundDevices()
     }
 
@@ -1344,7 +1593,8 @@ gravity = Gravity.CENTER
                 // لكن الاختيار التلقائي للمحفوظة/OBDII بالاسم فقط.
                 val isNew = d.address !in scanFound
                 scanFound[d.address] = d
-                if (isNew && (isObdName(name ?: "") || d.address == remembered)) {
+                if (isNew && (isObdName(name ?: "") || d.address == remembered) &&
+                    (ObdHub.connPhase == ConnPhase.SCANNING || ObdHub.connPhase == ConnPhase.FOUND)) {
                     ObdHub.publishConn(ConnPhase.FOUND,
                         "${name ?: d.address} (${d.address}) RSSI ${result.rssi}")
                 }
@@ -1367,6 +1617,9 @@ gravity = Gravity.CENTER
                 }
             }
             override fun onScanFailed(errorCode: Int) {
+                if (bleScanCb == null) return // بحث موقوف/قديم
+                if (ObdHub.connPhase != ConnPhase.SCANNING &&
+                    ObdHub.connPhase != ConnPhase.FOUND) return
                 ObdHub.publishConn(ConnPhase.FAILED,
                     (if (S.arabic) "فشل بحث BLE (كود $errorCode)" else "BLE scan failed (code $errorCode)") +
                     if (errorCode == 2) " — أعد تشغيل البلوتوث" else "")
@@ -1945,13 +2198,13 @@ gravity = Gravity.CENTER
                     3 -> Triple("ben-prado-all-data.json", "application/json", allDataJson())
                     else -> Triple("ben-prado-export.json", "application/json", everythingJson())
                 }
-                if (which == 6) {
+                if (which == 5) {
                     if (trip == null || trip.gpsPoints.isEmpty())
                         toast(if (ar) "لا مسار GPS بعد — فعّل الموقع وسُق" else "No GPS track yet — enable location and drive")
                     else chooseExportAction("ben-prado-track.gpx", "application/gpx+xml", TripRecorder.toGpx(trip))
                     return@setItems
                 }
-                if (which == 7) {
+                if (which == 6) {
                     if (trip == null) toast(if (ar) "لا رحلة بعد" else "No trip yet")
                     else shareTripFiles(trip)
                     return@setItems

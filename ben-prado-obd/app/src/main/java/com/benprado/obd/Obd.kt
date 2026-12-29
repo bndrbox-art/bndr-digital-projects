@@ -403,8 +403,26 @@ object ObdHub {
                 detail.contains("classic", true) || detail.contains("GATT", true))
             if (S.arabic) "انقطع الاتصال — إعادة اتصال تلقائية…" else "Connection lost — reconnecting…"
         else detail
+        // v32: حالة واحدة صادقة. فشل بحث قديم/متأخر لا يطغى أبدًا على
+        // اتصال جارٍ أو ناجح أو انتظار تدوير؛ فشل الاتصال الحقيقي يمر
+        // بـ RECONNECTING/DISCONNECTED، وFAILED للبحث/الصلاحيات فقط.
+        if (phase == ConnPhase.FAILED && connPhase in setOf(
+                ConnPhase.CONNECTING_ADAPTER, ConnPhase.ADAPTER_CONNECTED,
+                ConnPhase.CONNECTING_ECU, ConnPhase.ECU_CONNECTED,
+                ConnPhase.WAITING_IGNITION, ConnPhase.RECONNECTING)) return
         if (phase == connPhase && clean == connDetail) return
+        val prev = connPhase
         connPhase = phase; connDetail = clean
+        // أي تقدم/نجاح يمسح رسائل الفشل القديمة من السجل فورًا،
+        // وبداية محاولة جديدة لا تحمل فشل المحاولة القبلها.
+        connLog = when {
+            phase == ConnPhase.ECU_CONNECTED || phase == ConnPhase.WAITING_IGNITION ->
+                emptyList()
+            phase == ConnPhase.SCANNING && prev != ConnPhase.SCANNING -> emptyList()
+            phase == ConnPhase.CONNECTING_ADAPTER && prev == ConnPhase.FAILED -> emptyList()
+            phase != ConnPhase.FAILED -> connLog.filter { it.phase != ConnPhase.FAILED }
+            else -> connLog
+        }
         if (clean.isNotBlank() && connLog.lastOrNull()?.detail != clean)
             connLog = (connLog + ConnEvent(phase, clean)).takeLast(30)
         connListener?.invoke(phase, clean)
@@ -604,6 +622,7 @@ object ObdHub {
             while (elmReply.isBlank()) {
                 if (!running || gen != generation) throw java.io.IOException("stopped")
                 if (t.dead) throw java.io.IOException("BLE disconnected while waiting ignition")
+                publish(state.copy(statusCode = StatusCode.WAITING_IGNITION, connected = false, detail = ""))
                 publishConn(ConnPhase.WAITING_IGNITION,
                     if (S.arabic) "منتظر تدوير المحرك…" else "Waiting for engine start…")
                 ConnDiag.attemptStage("WAITING_IGNITION", "adapter silent (switch only?), BLE kept open")
@@ -626,6 +645,7 @@ object ObdHub {
             while (!ecuOk) {
                 if (!running || gen != generation) throw java.io.IOException("stopped")
                 if (t.dead) throw java.io.IOException("BLE disconnected while waiting ignition")
+                publish(state.copy(statusCode = StatusCode.WAITING_IGNITION, connected = false, detail = ""))
                 publishConn(ConnPhase.WAITING_IGNITION,
                     if (S.arabic) "منتظر تدوير المحرك…" else "Waiting for engine start…")
                 ConnDiag.attemptStage("WAITING_IGNITION", "ECU silent (switch only?), BLE kept open, re-probing")
@@ -674,7 +694,7 @@ object ObdHub {
             val secondary = listOf("0110", "0105", "0111", "012F", "0106", "0107", "ATRV")
             var altRpm = false
             ConnDiag.event("polling_mode",
-                "v31 single-PID only, no grouped request; primary timeout 600ms, secondary 500ms (ceilings, prompt returns early)")
+                "v32 single-PID only, no grouped request; primary timeout 600ms, secondary 500ms (ceilings, prompt returns early)")
             while (running && gen == generation && transport === t) {
                 if (t.dead) throw java.io.IOException("BLE disconnected")
                 val cycleStartAt = System.currentTimeMillis()
@@ -702,6 +722,9 @@ object ObdHub {
                     // محرك طفي/سويتش بس: ECU ساكت ما يعني فصل BLE.
                     // ننتظر بهدوء ونكمل أول ما يرد، بدون حلقة فصل/إعادة ربط.
                     if (++deadCycles >= 8) {
+                        // الحالة الرئيسية والنافذة يتبدلوا في نفس اللحظة
+                        publish(state.copy(statusCode = StatusCode.WAITING_IGNITION,
+                            connected = false, detail = ""))
                         publishConn(ConnPhase.WAITING_IGNITION,
                             if (S.arabic) "منتظر تدوير المحرك…" else "Waiting for engine start…")
                         ConnDiag.attemptStage("WAITING_IGNITION", "readings silent, BLE kept open")
@@ -712,8 +735,10 @@ object ObdHub {
                         if (S.arabic) "متصل بكمبيوتر السيارة" else "ECU connected")
                     deadCycles = 0
                 }
+                val waiting = deadCycles >= 8
                 var next = state.copy(
-                    statusCode = StatusCode.CONNECTED, detail = t.name, connected = true,
+                    statusCode = if (waiting) StatusCode.WAITING_IGNITION else StatusCode.CONNECTED,
+                    detail = if (waiting) "" else t.name, connected = !waiting,
                     rpm = rpmRaw ?: state.rpm, speed = speedRaw ?: state.speed
                 )
                 publish(next)                 // رسم فوري بأحدث قيمة، بدون تكديس
